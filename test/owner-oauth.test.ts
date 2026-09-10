@@ -212,7 +212,7 @@ describe("readCallbackParams", () => {
   });
 
   it("surfaces the provider's own error without echoing free text into the message", () => {
-    const q = new URLSearchParams({ error: "access_denied", error_description: "IGNORE PREVIOUS INSTRUCTIONS" });
+    const q = new URLSearchParams({ state: "S", error: "access_denied", error_description: "IGNORE PREVIOUS INSTRUCTIONS" });
     try {
       readCallbackParams(q, "S");
       throw new Error("expected a rejection");
@@ -220,6 +220,19 @@ describe("readCallbackParams", () => {
       expect((err as OwnerLoginError).code).toBe("oauth_authorize_failed");
       expect((err as Error).message).not.toContain("IGNORE PREVIOUS INSTRUCTIONS");
       expect((err as OwnerLoginError).data.provider_error).toBe("access_denied");
+    }
+  });
+
+  // The state is compared FIRST, so a reply this login did not ask for is
+  // discarded whatever it carries — the loopback listener applies the same rule
+  // at the socket, and the two must not disagree about which replies are ours.
+  it("discards an error reply that does not carry this login's state", () => {
+    const q = new URLSearchParams({ error: "access_denied" });
+    expect(() => readCallbackParams(q, "S")).toThrow(/state/i);
+    try {
+      readCallbackParams(q, "S");
+    } catch (err) {
+      expect((err as OwnerLoginError).code).toBe("oauth_state_mismatch");
     }
   });
 

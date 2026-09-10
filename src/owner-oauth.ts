@@ -236,19 +236,23 @@ function safeErrorCode(value: unknown): string | undefined {
  * error's data bag, so a failure that gets logged cannot replay the exchange.
  */
 export function readCallbackParams(query: URLSearchParams, expectedState: string): string {
-  const providerError = query.get("error");
-  if (providerError !== null) {
-    throw new OwnerLoginError("The sign-in was refused at the provider.", "oauth_authorize_failed", {
-      provider_error: safeErrorCode(providerError) ?? "unknown",
-      provider_message: truncate(query.get("error_description")),
-    });
-  }
+  // The state first, whatever else the reply carries: a reply this login did
+  // not ask for is not ours to read. The loopback listener applies the same
+  // rule at the socket, and the two must not disagree about which replies are
+  // ours. An authorization server echoes the state on an error redirect too.
   const state = query.get("state");
   if (state === null || state !== expectedState) {
     throw new OwnerLoginError(
       "The sign-in reply did not carry the state this login started with, so it was discarded.",
       "oauth_state_mismatch",
     );
+  }
+  const providerError = query.get("error");
+  if (providerError !== null) {
+    throw new OwnerLoginError("The sign-in was refused at the provider.", "oauth_authorize_failed", {
+      provider_error: safeErrorCode(providerError) ?? "unknown",
+      provider_message: truncate(query.get("error_description")),
+    });
   }
   const code = query.get("code");
   if (code === null || code.length === 0) {

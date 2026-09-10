@@ -60,6 +60,12 @@ export type WaitForCallback = (opts: {
   port: number;
   path: string;
   timeoutMs: number;
+  /**
+   * The state THIS login minted. Only a reply carrying it consumes the one
+   * shot: the port is fixed and reachable by any local page, so without this
+   * a single unrelated hit on the callback path aborts the ceremony.
+   */
+  expectedState: string;
 }) => Promise<LoopbackListener>;
 
 export interface OwnerLoginDeps {
@@ -144,6 +150,7 @@ export async function runOwnerLogin(deps: OwnerLoginDeps): Promise<number> {
       port: OWNER_LOOPBACK_PORT,
       path: OWNER_LOOPBACK_PATH,
       timeoutMs: deps.timeoutMs ?? CALLBACK_TIMEOUT_MS,
+      expectedState: state,
     });
     // Nothing awaits `callback` until after the browser is opened, and the
     // listener can fail (timeout, socket error) inside that window. Mark it
