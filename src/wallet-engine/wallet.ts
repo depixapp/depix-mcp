@@ -128,6 +128,10 @@ import { CryptorefillsClient, type CryptorefillsFetch } from "./giftcards/crypto
 import { GiftcardOrderStore } from "./giftcards/store.js";
 import { MerchantNamespace } from "./merchant.js";
 
+// How far past the last used index a vanilla (non-waterfalls) scan keeps
+// walking — the depth a degraded sync still covers on its own (§2.6).
+const VANILLA_GAP_LIMIT = 20;
+
 export interface WalletSyncOptions {
   /** Override the Esplora provider chain (default: waterfalls→vanilla §2.6). */
   providers?: EsploraProvider[];
@@ -1339,6 +1343,7 @@ export class DepixWallet {
     this.assertBackupConfirmed();
     const wollet = await this.ensureWollet();
     if (typeof options.index === "number") {
+      await this.assertIndexWithinScanReach(wollet, options.index);
       return wollet.address(options.index).address().toString();
     }
     // Serialize the read-modify-write of nextReceiveIndex under the same
@@ -1362,6 +1367,29 @@ export class DepixWallet {
       await this.refreshFile();
       return wollet.address(idx).address().toString();
     });
+  }
+
+  /**
+   * Fail an explicit index a scan could never reach again. The explicit-index
+   * path leaves the degraded-scan coverage floor untouched (a typoed huge index
+   * would poison every degraded scan up to the clamp), so an index far past the
+   * frontier hands out an address that a gap-limit walk cannot rediscover: the
+   * payment confirms on chain and the wallet keeps reporting nothing. The
+   * ceiling is the deepest index any of the three frontier sources knows, plus
+   * the gap a vanilla scan walks from there.
+   */
+  private async assertIndexWithinScanReach(wollet: Wollet, index: number): Promise<void> {
+    const lastUnused = wollet.address(null).index();
+    const next = this.file.nextReceiveIndex ?? 0;
+    const hint = await this.updateStore.readScanHint().catch(() => 0);
+    const ceiling = Math.max(lastUnused ?? 0, next, hint) + VANILLA_GAP_LIMIT;
+    if (index > ceiling) {
+      throw new WalletError(
+        "INVALID_ARGUMENT",
+        `index ${index} is beyond this wallet's scan coverage (highest reachable: ${ceiling}). ` +
+          "A payment to it would be invisible to a rescan. Omit index for a fresh receive address."
+      );
+    }
   }
 
   /**
