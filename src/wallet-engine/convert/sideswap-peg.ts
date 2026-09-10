@@ -392,13 +392,29 @@ export class SideSwapPeg {
   }
 
   /**
-   * Refuse a peg-out below the live SideSwap minimum, BEFORE the L-BTC send is
-   * built (P6). Both sources are best-effort: peg_quote's direction-specific
-   * min_amount is preferred, server_status's min_peg_out_amount backs it, and
-   * the conservative floor covers a server that answered with neither.
+   * The live peg-out minimum (sats) for an amount about to be sent — the same
+   * resolution pegOut() enforces, exposed so a route planner can refuse a
+   * doomed peg-out BEFORE an earlier leg swaps for it. Opens its own socket;
+   * reads only.
    */
-  private async assertPegOutAboveMin(client: SideSwapClient, amountSats: bigint): Promise<void> {
-    const sendAmount = amountSats <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(amountSats) : null;
+  async pegOutMinSats(amountSats?: bigint | null): Promise<bigint> {
+    const client = this.clientFactory({});
+    try {
+      await client.connect();
+      return await this.readPegOutMinSats(client, amountSats ?? null);
+    } finally {
+      client.disconnect();
+    }
+  }
+
+  /**
+   * Both sources are best-effort: peg_quote's direction-specific min_amount is
+   * preferred, server_status's min_peg_out_amount backs it, and the conservative
+   * floor covers a server that answered with neither.
+   */
+  private async readPegOutMinSats(client: SideSwapClient, amountSats: bigint | null): Promise<bigint> {
+    const sendAmount =
+      amountSats !== null && amountSats <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(amountSats) : null;
     let quoteMin: number | null = null;
     try {
       quoteMin = (await client.pegQuote({ pegIn: false, sendAmountSats: sendAmount }))?.minAmount ?? null;
@@ -411,8 +427,15 @@ export class SideSwapPeg {
     } catch {
       /* advisory — the floor covers a silent server */
     }
+    return resolvePegOutMinSats(quoteMin, statusMin);
+  }
 
-    const minSats = resolvePegOutMinSats(quoteMin, statusMin);
+  /**
+   * Refuse a peg-out below the live SideSwap minimum, BEFORE the L-BTC send is
+   * built (P6).
+   */
+  private async assertPegOutAboveMin(client: SideSwapClient, amountSats: bigint): Promise<void> {
+    const minSats = await this.readPegOutMinSats(client, amountSats);
     if (amountSats < minSats) {
       const err = new WalletError(
         "INVALID_AMOUNT",
@@ -421,8 +444,12 @@ export class SideSwapPeg {
         { details: { amountSats: amountSats.toString(), minSats: minSats.toString() } }
       );
       // Nothing was signed or sent — a multi-hop caller may keep the plan for
-      // retry rather than parking it as an ambiguous failure (§5.3).
+      // retry rather than parking it as an ambiguous failure (§5.3). The
+      // refusal is about the amount itself, though: a resumed plan recomputes
+      // the same carry and is refused identically, so the caller parks it
+      // instead of retrying on every boot.
       (err as { nothingLocked?: boolean }).nothingLocked = true;
+      (err as { deterministicRefusal?: boolean }).deterministicRefusal = true;
       throw err;
     }
   }

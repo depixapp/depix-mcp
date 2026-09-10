@@ -166,6 +166,16 @@ function isRetrySafeLegError(err: unknown): boolean {
   return (err as { nothingLocked?: boolean } | null)?.nothingLocked === true;
 }
 
+/**
+ * A refusal a retry cannot clear: the provider judged the amount the previous
+ * leg settled, and every resume recomputes that same amount. Only the thrower
+ * knows this (the below-minimum peg-out tags it), and without the tag such a
+ * leg resets to `pending` and is re-attempted on every open() forever.
+ */
+function isDeterministicLegRefusal(err: unknown): boolean {
+  return (err as { deterministicRefusal?: boolean } | null)?.deterministicRefusal === true;
+}
+
 // ─── execution ─────────────────────────────────────────────────────────────────
 
 interface DriveArgs {
@@ -321,6 +331,26 @@ async function drivePlan(args: DriveArgs): Promise<ConvertResult> {
         throw err;
       }
       // Money already moved in earlier legs — the plan must survive.
+      if (isRetrySafeLegError(err) && isDeterministicLegRefusal(err)) {
+        // Nothing moved in THIS leg, but a retry would ask the same question
+        // with the same amount, so the plan is parked with the instruction
+        // instead of queued behind a refusal that never changes.
+        const note =
+          `${legLabel(route, i)} refused the amount it was given ` +
+          `(${String((err as Error)?.message ?? err)}). Nothing moved in this leg, and a retry would compute ` +
+          `the same amount and be refused again. The wallet holds the previous leg's output; run the ` +
+          `remaining legs manually once the amount clears: ${manualRemainingLegs(route, i)}.`;
+        await store.patch(plan.planId, (r) => {
+          r.state = "needs_review";
+          r.note = note;
+        });
+        logger.error("multi-hop leg refused for its amount — plan parked for review, not retried", {
+          planId: plan.planId,
+          leg: i + 1,
+          error: String((err as Error)?.message ?? err)
+        });
+        return pendingResult(route, txids, note);
+      }
       if (isRetrySafeLegError(err)) {
         // Provably nothing moved in THIS leg — reset it so the next
         // recover()/open() re-executes it.

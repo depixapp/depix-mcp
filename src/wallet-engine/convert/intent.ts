@@ -93,6 +93,12 @@ export interface IntentSideswap {
   pegIn(): Promise<PegInResult>;
   pegOut(params: PegOutParams): Promise<PegOutResult>;
   pegStatus(args: { orderId: string; pegIn: boolean }): Promise<PegStatusResult>;
+  /**
+   * The live peg-out minimum (sats). Optional so a hand-built deps object stays
+   * valid; without it a multi-hop peg-out is only bounded at the exit leg, after
+   * the earlier legs have already moved.
+   */
+  pegOutMinSats?(amountSats?: bigint | null): Promise<bigint>;
 }
 
 export interface IntentSideshift {
@@ -1029,6 +1035,49 @@ export async function executeLeg(
 }
 
 /**
+ * Refuse a multi-hop peg-out whose estimated L-BTC output cannot reach the live
+ * peg-out minimum, BEFORE the earlier legs move. The minimum is enforced inside
+ * pegOut() — the LAST leg — so by the time it speaks the wallet has already paid
+ * a swap spread for an exit SideSwap was always going to refuse (a below-minimum
+ * deposit is discarded on-chain with no refund, so the exit cannot simply be
+ * attempted). Best-effort on both sides: no estimate, or no way to read the
+ * minimum, and the route runs exactly as it did before. The price is one extra
+ * estimate round trip on a peg-out route, paid before anything is signed.
+ */
+async function assertMultiHopPegOutCanClearMinimum(
+  route: Route,
+  params: ConvertParams,
+  deps: IntentDeps
+): Promise<void> {
+  if (route.legs.length < 2 || route.legs[route.legs.length - 1]?.method !== "pegOut") return;
+  if (typeof deps.sideswap.pegOutMinSats !== "function") return;
+
+  let intoPegOut: bigint | null;
+  try {
+    const quoted = await quoteRoute(route, params, deps, null);
+    intoPegOut = quoted.legs[quoted.legs.length - 2]?.estimatedReceivedSats ?? null;
+  } catch {
+    return; // an unestimatable route is not a doomed one
+  }
+  if (intoPegOut === null || intoPegOut <= 0n) return;
+
+  let minSats: bigint;
+  try {
+    minSats = await deps.sideswap.pegOutMinSats(intoPegOut);
+  } catch {
+    return; // the exit leg still reads the minimum for itself
+  }
+  if (intoPegOut >= minSats) return;
+
+  throw new WalletError(
+    "INVALID_AMOUNT",
+    `this route swaps to about ${intoPegOut} sats of L-BTC, below SideSwap's peg-out minimum of ${minSats} sats; ` +
+      "a smaller deposit is discarded on-chain with no refund. Convert a larger amount.",
+    { details: { estimatedSats: intoPegOut.toString(), minSats: minSats.toString() } }
+  );
+}
+
+/**
  * Execute ONE conversion intent. Resolves the route from the trio (refusing to
  * choose among multiple candidates — MULTIPLE_ROUTES_AVAILABLE) and executes
  * it: single-hop directly, multi-hop end to end behind a persisted plan with
@@ -1039,6 +1088,7 @@ export async function convertIntent(params: ConvertParams, deps: IntentDeps): Pr
   validateIntent(params);
   const route = resolveSingleRoute(params);
   await assertRouteCreatable(route, deps);
+  await assertMultiHopPegOutCanClearMinimum(route, params, deps);
   const ctx: ExecuteContext = {
     route,
     wait: params.wait ?? true,

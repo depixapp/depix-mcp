@@ -20,6 +20,7 @@ import type { GuardrailIntent } from "../../src/wallet-engine/guardrails/guardra
 import { PendingPegIn } from "../../src/wallet-engine/convert/pending-pegin.js";
 import { SideSwapPeg } from "../../src/wallet-engine/convert/sideswap-peg.js";
 import { convertIntent, type IntentDeps } from "../../src/wallet-engine/convert/intent.js";
+import { resumeConversionPlans } from "../../src/wallet-engine/convert/multihop.js";
 import { enumerateRoutes } from "../../src/wallet-engine/convert/routes.js";
 import { ConversionPlanStore } from "../../src/wallet-engine/convert/plan-store.js";
 import type { SideSwapQuote, SwapExecuteResult } from "../../src/wallet-engine/convert/sideswap.js";
@@ -67,6 +68,8 @@ function makeHooks(dataDir: string, over: Partial<ConvertWalletHooks> = {}): { h
   };
   return { hooks, spies };
 }
+
+const SILENT = { debug() {}, info() {}, warn() {}, error() {} };
 
 let dataDir: string;
 let pending: PendingPegIn;
@@ -152,7 +155,7 @@ describe("SideSwapPeg.pegOut — refuses a below-minimum amount before broadcast
 
 // A market-swap leg whose execute() settles `executedRecvSats` L-BTC (distinct
 // from any estimate) — the real amount the following peg-out leg must size on.
-function fakeSwapQuoteFactory(executedRecvSats: bigint) {
+function fakeSwapQuoteFactory(executedRecvSats: bigint, onExecute: () => void = () => {}) {
   return async (params: { from: string; to: string; amountSats: bigint }) => {
     const quote: SideSwapQuote = {
       quoteId: "Q1",
@@ -169,14 +172,17 @@ function fakeSwapQuoteFactory(executedRecvSats: bigint) {
     };
     return {
       next: async () => quote,
-      execute: async (q: SideSwapQuote): Promise<SwapExecuteResult> => ({
-        txid: "swap_txid",
-        from: q.from,
-        to: q.to,
-        sendAmountSats: q.sendAmountSats,
-        recvAmountSats: executedRecvSats,
-        brlCents: 100
-      }),
+      execute: async (q: SideSwapQuote): Promise<SwapExecuteResult> => {
+        onExecute();
+        return {
+          txid: "swap_txid",
+          from: q.from,
+          to: q.to,
+          sendAmountSats: q.sendAmountSats,
+          recvAmountSats: executedRecvSats,
+          brlCents: 100
+        };
+      },
       close: () => {}
     };
   };
@@ -227,7 +233,7 @@ describe("multi-hop — a below-minimum final peg-out leg never crosses into bro
     });
   });
 
-  it("(c) leg 1 settles below the peg-out minimum; the peg leg is refused pre-broadcast and the plan is kept for retry", async () => {
+  it("(c) leg 1 settles below the peg-out minimum; the peg leg is refused pre-broadcast and the plan is parked, not retried", async () => {
     const route = enumerateRoutes({ from: "DEPIX", to: "BTC", network: "bitcoin" }).find(
       (r) => r.legs[r.legs.length - 1]?.method === "pegOut"
     );
@@ -260,12 +266,116 @@ describe("multi-hop — a below-minimum final peg-out leg never crosses into bro
     // leg 0 stays in the wallet instead of being burned.
     expect(client.pegOutCalls).toHaveLength(0);
     expect(spies.broadcast).toBe(0);
-    // The refusal is pre-broadcast, so the plan is kept for retry (not parked as
-    // an ambiguous failure), and the minimum is surfaced to the caller.
+    // Nothing moved, but a retry would recompute the same 42 sats and be refused
+    // again — so the plan is PARKED with the minimum in its note, not queued for
+    // a retry that re-runs on every open() forever.
     expect(res.status).toBe("pending");
     expect(String(res.nextStep)).toContain("100000");
     const saved = await store.get("plan-p6");
-    expect(saved?.state).toBe("pending");
+    expect(saved?.state).toBe("needs_review");
+    expect(String(saved?.note)).toContain("100000");
     expect(await store.count()).toBe(1);
+
+    // Every later recover()/open() leaves it alone instead of re-driving the leg.
+    const summary = await resumeConversionPlans(deps, SILENT);
+    expect(summary.needsReview).toBe(1);
+    expect(summary.advanced).toBe(0);
+    expect(client.pegOutCalls).toHaveLength(0);
+    expect(spies.ensureWollet).toBe(0);
+  });
+
+  it("(f) the minimum is checked BEFORE leg 1 swaps: nothing executes and no plan is written", async () => {
+    const route = enumerateRoutes({ from: "DEPIX", to: "BTC", network: "bitcoin" }).find(
+      (r) => r.legs[r.legs.length - 1]?.method === "pegOut"
+    );
+    if (!route) throw new Error("expected a DEPIX→BTC route ending in pegOut");
+
+    const client = new FakeSideSwapClient();
+    const { hooks, spies } = makeHooks(dataDir);
+    const peg = new SideSwapPeg({ hooks, pending, clientFactory: () => client });
+    let swapExecutes = 0;
+    const deps: IntentDeps = {
+      sideswap: {
+        quote: fakeSwapQuoteFactory(42n, () => {
+          swapExecutes += 1;
+        }),
+        pegIn: () => peg.pegIn(),
+        pegOut: (p) => peg.pegOut(p),
+        pegStatus: (a) => peg.pegStatus(a),
+        pegOutMinSats: async () => 100_000n
+      },
+      sideshift: UNUSED_SIDESHIFT,
+      getBoltz: boltzUnused,
+      planStore: store,
+      newPlanId: () => "plan-p6f",
+      pollIntervalMs: 1
+    };
+
+    const err = await convertIntent(
+      { from: "DEPIX", to: "BTC", network: "bitcoin", route: route.id, address: "bc1qdestination", amount: 100_000_000n },
+      deps
+    ).catch((e) => e);
+
+    expect(isDepixSdkError(err, "INVALID_AMOUNT")).toBe(true);
+    expect(String((err as Error).message)).toContain("100000");
+    // The swap never executed, so the wallet still holds its DePix, and no plan
+    // was written for a route that could not have completed.
+    expect(swapExecutes).toBe(0);
+    expect(client.pegOutCalls).toHaveLength(0);
+    expect(spies.broadcast).toBe(0);
+    expect(await store.count()).toBe(0);
+  });
+
+  it("(f2) a route whose estimate clears the minimum still runs its legs", async () => {
+    const route = enumerateRoutes({ from: "DEPIX", to: "BTC", network: "bitcoin" }).find(
+      (r) => r.legs[r.legs.length - 1]?.method === "pegOut"
+    );
+    if (!route) throw new Error("expected a DEPIX→BTC route ending in pegOut");
+
+    const client = new FakeSideSwapClient();
+    const { hooks } = makeHooks(dataDir);
+    const peg = new SideSwapPeg({ hooks, pending, clientFactory: () => client });
+    let swapExecutes = 0;
+    const deps: IntentDeps = {
+      sideswap: {
+        quote: fakeSwapQuoteFactory(200_000n, () => {
+          swapExecutes += 1;
+        }),
+        pegIn: () => peg.pegIn(),
+        pegOut: (p) => peg.pegOut(p),
+        pegStatus: (a) => peg.pegStatus(a),
+        pegOutMinSats: async () => 100_000n
+      },
+      sideshift: UNUSED_SIDESHIFT,
+      getBoltz: boltzUnused,
+      planStore: store,
+      newPlanId: () => "plan-p6g",
+      pollIntervalMs: 1
+    };
+
+    await convertIntent(
+      { from: "DEPIX", to: "BTC", network: "bitcoin", route: route.id, address: "bc1qdestination", amount: 100_000_000n },
+      deps
+    );
+
+    // Leg 1 swapped and the peg leg opened its order — the pre-flight let both
+    // through and the leg-time guard is what the peg-out answers to.
+    expect(swapExecutes).toBe(1);
+    expect(client.pegOutCalls).toHaveLength(1);
+  });
+});
+
+describe("SideSwapPeg.pegOutMinSats — the pre-flight reads the same minimum pegOut enforces", () => {
+  it("(g) reports the live server minimum, and the conservative floor when the server is silent", async () => {
+    const { hooks } = makeHooks(dataDir);
+    const live = new SideSwapPeg({
+      hooks,
+      pending,
+      clientFactory: () => new FakeSideSwapClient({ serverStatus: async () => ({ min_peg_out_amount: 50_000 }) })
+    });
+    expect(await live.pegOutMinSats()).toBe(50_000n);
+
+    const silent = new SideSwapPeg({ hooks, pending, clientFactory: () => new FakeSideSwapClient() });
+    expect(await silent.pegOutMinSats()).toBe(100_000n);
   });
 });
