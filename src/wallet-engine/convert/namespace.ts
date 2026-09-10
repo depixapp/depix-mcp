@@ -97,6 +97,11 @@ export class SideSwapNamespace {
     return this.peg.pegStatus(args);
   }
 
+  /** The live peg-out minimum in sats (read-only) — what a route planner checks against. */
+  pegOutMinSats(amountSats?: bigint | null): Promise<bigint> {
+    return this.peg.pegOutMinSats(amountSats);
+  }
+
   /** Read the tracked in-flight peg-in, if any. */
   getPendingPegIn(): Promise<PegInResult | null> {
     return this.peg.getPendingPegIn();
