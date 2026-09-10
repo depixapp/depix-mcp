@@ -8,9 +8,14 @@ import { ASSETS } from "../../src/wallet-engine/assets.js";
 import { Pset, buildWollet, descriptorFromMnemonic } from "../../src/wallet-engine/engine/lwk.js";
 import {
   assertSwapPsetPaysAndBalances,
+  assertSwapSpendsOnlyOfferedUtxos,
   inspectSwapPset,
+  makeForeignPsetSigner,
+  outpointKey,
+  readPsetInputOutpoints,
   type SwapPsetInspection
 } from "../../src/wallet-engine/convert/sideswap.js";
+import type { ConvertWalletHooks } from "../../src/wallet-engine/convert/hooks.js";
 import { assertPegOutRecipient, type PegOutRecipient } from "../../src/wallet-engine/convert/sideswap-peg.js";
 import { isDepixSdkError } from "../../src/wallet-engine/errors.js";
 
@@ -151,6 +156,52 @@ describe("assertSwapPsetPaysAndBalances — SEND-SIDE bound is FAIL-CLOSED (§5.
   });
 });
 
+describe("assertSwapPsetPaysAndBalances — NON-PAIR asset outflow is FAIL-CLOSED (§5.1/G3)", () => {
+  // The wallet offers ONLY from-asset UTXOs (selectSwapUtxos), and for a non-BTC
+  // from-asset the dealer funds the L-BTC network fee itself — so an honest PSET
+  // nets >= 0 in every asset that is neither side of the pair. A dealer that
+  // knows the blinders of one of our UTXOs (it blinded every output it ever paid
+  // us) could otherwise add it as an extra input, pay the quoted recv and pocket
+  // that asset: the recv band and the send-side bound both read a single key.
+  const USDT = ASSETS.USDT.id;
+  const withThird = (thirdNet: bigint, third = USDT): SwapPsetInspection =>
+    inspection({ netBalances: new Map([[LBTC, RECV], [DEPIX, -SEND], [third, thirdNet]]) });
+
+  it("aborts when the PSET spends an asset that is neither side of the swap", () => {
+    expect(() => assertSwapPsetPaysAndBalances(withThird(-1n), expectValid)).toThrow();
+    try {
+      assertSwapPsetPaysAndBalances(withThird(-1n), expectValid);
+    } catch (e) {
+      expect(isSwapFail(e)).toBe(true);
+    }
+  });
+
+  it("aborts on the live shape of the attack: a whole third-asset UTXO drained alongside an honest pair", () => {
+    expect(() => assertSwapPsetPaysAndBalances(withThird(-50_000_000n), expectValid)).toThrow();
+  });
+
+  it("aborts for a third asset keyed in a different hex case", () => {
+    expect(() => assertSwapPsetPaysAndBalances(withThird(-1n, USDT.toUpperCase()), expectValid)).toThrow();
+  });
+
+  it("passes when the third asset nets zero or positive (dealer-funded fee, dealer-paid dust)", () => {
+    expect(() => assertSwapPsetPaysAndBalances(withThird(0n), expectValid)).not.toThrow();
+    expect(() => assertSwapPsetPaysAndBalances(withThird(7n), expectValid)).not.toThrow();
+  });
+
+  it("bounds L-BTC when it is neither side of the pair (DEPIX → USDT)", () => {
+    const depixToUsdt = { ...expectValid, recvAssetId: USDT };
+    const netBalances = new Map([[USDT, RECV], [DEPIX, -SEND], [LBTC, -50_000_000n]]);
+    expect(() => assertSwapPsetPaysAndBalances(inspection({ netBalances }), depixToUsdt)).toThrow();
+    expect(() =>
+      assertSwapPsetPaysAndBalances(
+        inspection({ netBalances: new Map([[USDT, RECV], [DEPIX, -SEND]]) }),
+        depixToUsdt
+      )
+    ).not.toThrow();
+  });
+});
+
 describe("inspectSwapPset — offline lwk adapter smoke", () => {
   it("returns a Map (not null) and an output-scripts array for a real empty PSET", () => {
     const wollet = buildWollet(
@@ -164,6 +215,83 @@ describe("inspectSwapPset — offline lwk adapter smoke", () => {
     // into a Map — NOT left null, which would fail-close every legit swap.
     expect(result.netBalances).toBeInstanceOf(Map);
     expect(Array.isArray(result.outputScriptsHex)).toBe(true);
+    wollet.free();
+  });
+});
+
+describe("swap PSET inputs must be UTXOs we offered (§5.1/G3)", () => {
+  // Hand-built PSET spending exactly one outpoint (prevout txid 01..20 in
+  // internal order, vout 7); the empty fixture above would prove nothing about
+  // an input reader.
+  const ONE_INPUT_PSET_B64 =
+    "cHNldP8BAgQCAAAAAQQBAQEFAQABBgEDAfsEAgAAAAABDiABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAEPBAcAAAAA";
+  const ONE_INPUT_OUTPOINT = outpointKey(
+    "201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201",
+    7
+  );
+  const OURS = outpointKey("bb".repeat(32), 1);
+  const THEIRS = outpointKey("cc".repeat(32), 0);
+  const offered = [{ txid: "bb".repeat(32), vout: 1 }];
+
+  it("reads the outpoints a real PSET spends", () => {
+    expect(readPsetInputOutpoints(new Pset(ONE_INPUT_PSET_B64) as never)).toEqual([ONE_INPUT_OUTPOINT]);
+    expect(readPsetInputOutpoints(new Pset("cHNldP8BAgQCAAAAAQQBAAEFAQABBgEDAfsEAgAAAAA=") as never)).toEqual([]);
+  });
+
+  it("passes when every wallet-owned input is one we offered", () => {
+    expect(() => assertSwapSpendsOnlyOfferedUtxos([OURS], new Set([OURS]), offered)).not.toThrow();
+  });
+
+  it("ignores inputs that are not ours — the dealer funds its own side of the swap", () => {
+    expect(() => assertSwapSpendsOnlyOfferedUtxos([OURS, THEIRS], new Set([OURS]), offered)).not.toThrow();
+  });
+
+  it("FAIL-CLOSED: a wallet UTXO we never offered aborts, unsigned", () => {
+    const unoffered = outpointKey("dd".repeat(32), 3);
+    expect(() =>
+      assertSwapSpendsOnlyOfferedUtxos([OURS, unoffered], new Set([OURS, unoffered]), offered)
+    ).toThrow();
+    try {
+      assertSwapSpendsOnlyOfferedUtxos([unoffered], new Set([unoffered]), offered);
+    } catch (e) {
+      expect(isSwapFail(e)).toBe(true);
+    }
+  });
+
+  it("FAIL-CLOSED: an empty offer accepts no wallet input at all", () => {
+    expect(() => assertSwapSpendsOnlyOfferedUtxos([OURS], new Set([OURS]), [])).toThrow();
+  });
+
+  it("compares outpoints regardless of txid hex case", () => {
+    const upper = { txid: "BB".repeat(32), vout: 1 };
+    expect(() => assertSwapSpendsOnlyOfferedUtxos([OURS], new Set([OURS]), [upper])).not.toThrow();
+  });
+
+  it("the real signer reads a foreign PSET's inputs and reaches validation when none of them are ours", async () => {
+    // Whole glue against real lwk: addDetails, both outpoint readers and the
+    // bound. This wallet owns nothing, so the PSET's single input is the
+    // dealer's own and the bound must let it through to validate().
+    const wollet = buildWollet(
+      descriptorFromMnemonic(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+      )
+    );
+    const hooks = {
+      ensureWollet: async () => wollet,
+      decryptMnemonic: async () => {
+        throw new Error("nothing may be signed in this test");
+      }
+    } as unknown as ConvertWalletHooks;
+
+    await expect(
+      makeForeignPsetSigner(hooks)(
+        ONE_INPUT_PSET_B64,
+        () => {
+          throw new Error("VALIDATION_REACHED");
+        },
+        []
+      )
+    ).rejects.toThrow("VALIDATION_REACHED");
     wollet.free();
   });
 });
