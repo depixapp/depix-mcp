@@ -10,10 +10,12 @@
 // Mechanics: `<dataDir>/.lock` created with O_EXCL containing PID + timestamp.
 // A second process gets a typed WALLET_DIR_LOCKED immediately — no silent
 // read-only fallback. Stale detection: if the recorded PID is dead (ESRCH),
-// the lock is broken and taken over.
+// the lock is broken and taken over — by renaming it aside, so that of several
+// processes judging the same dead lock exactly one captures it.
 
 import { readFileSync } from "node:fs";
-import { open, readFile, unlink } from "node:fs/promises";
+import { link, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { hostname, uptime } from "node:os";
 import { join } from "node:path";
 import { WalletError } from "../errors.js";
@@ -92,6 +94,69 @@ function sameBoot(a: string, b: string): boolean {
   return true;
 }
 
+// A captured stale lock is parked under this prefix for the moment between the
+// rename that takes it and the unlink that drops it. Anything older than the
+// max age was orphaned by a process that died in between.
+const TOMBSTONE_PREFIX = ".lock.stale.";
+const TOMBSTONE_MAX_AGE_MS = 5 * 60_000;
+
+/** Raw content of a lock file, or null when it cannot be read. */
+async function readLock(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** The pid a lock file records, or null when it is missing or unparseable. */
+async function lockHolderPid(lockPath: string): Promise<number | null> {
+  const content = await readLock(lockPath);
+  if (content === null) return null;
+  const parsed = Number.parseInt(content, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+// The pid also travels as a DETAIL: the `backup` ceremony rewrites this message
+// for a human ("quit the app holding it"), and reading the holder back out of
+// prose would break the first time the prose changes.
+function lockedError(pid: number | null): WalletError {
+  return new WalletError(
+    "WALLET_DIR_LOCKED",
+    `Data dir is locked by another process (pid ${pid}). ` +
+      "Two processes must not share a wallet dataDir — use distinct DEPIX_WALLET_DIR " +
+      "values (distinct wallets) or a single shared process.",
+    { details: { pid } }
+  );
+}
+
+/**
+ * Drop tombstones left by a process that died between capturing a stale lock
+ * and dropping it. Best-effort: leftovers are clutter, never a reason to refuse
+ * the lock.
+ */
+async function sweepTombstones(dataDir: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dataDir);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - TOMBSTONE_MAX_AGE_MS;
+  await Promise.all(
+    names
+      .filter((name) => name.startsWith(TOMBSTONE_PREFIX))
+      .map(async (name) => {
+        const path = join(dataDir, name);
+        try {
+          if ((await stat(path)).mtimeMs < cutoff) await unlink(path);
+        } catch {
+          // Already gone, or another contender is sweeping the same file.
+        }
+      })
+  );
+}
+
 async function tryCreate(lockPath: string): Promise<boolean> {
   try {
     const fh = await open(lockPath, "wx", FILE_MODE);
@@ -118,6 +183,13 @@ export async function acquireDirLock(dataDir: string): Promise<DirLock> {
   // Two passes: initial attempt, then one retry after breaking a stale lock.
   for (let attempt = 0; attempt < 2; attempt++) {
     if (await tryCreate(lockPath)) {
+      // The create is exclusive, but a contender still acting on an older lock
+      // can remove this one right after it: a holder whose pid is not the one
+      // on disk owns nothing, and returning it would put two processes in the
+      // same dataDir. An unreadable file proves nothing and must not refuse a
+      // legitimate boot.
+      const holder = await lockHolderPid(lockPath);
+      if (holder !== null && holder !== process.pid) throw lockedError(holder);
       return {
         path: lockPath,
         async release() {
@@ -138,15 +210,15 @@ export async function acquireDirLock(dataDir: string): Promise<DirLock> {
     // and retry once.
     let ownerPid: number | null;
     let ownerBootId: string | null = null;
-    try {
-      const content = await readFile(lockPath, "utf8");
-      const lines = content.split("\n");
+    const staleContent = await readLock(lockPath);
+    if (staleContent === null) {
+      ownerPid = null; // unreadable → treat as stale
+    } else {
+      const lines = staleContent.split("\n");
       const parsed = Number.parseInt(lines[0] ?? "", 10);
       ownerPid = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
       // Line 3 (boot id) is absent in pre-existing 2-line lock files — null then.
       ownerBootId = lines[2]?.trim() ? lines[2].trim() : null;
-    } catch {
-      ownerPid = null; // unreadable → treat as stale
     }
 
     // Held only when the PID is alive AND (the recorded boot matches OR no boot
@@ -158,22 +230,39 @@ export async function acquireDirLock(dataDir: string): Promise<DirLock> {
       (ownerBootId === null || sameBoot(ownerBootId, bootId()));
 
     if (heldByLiveProcess) {
-      // The pid also travels as a DETAIL: the `backup` ceremony rewrites this
-      // message for a human ("quit the app holding it"), and reading the holder
-      // back out of prose would break the first time the prose changes.
+      throw lockedError(ownerPid);
+    }
+
+    // Capture the stale lock with rename(2): it moves a given file exactly
+    // once, so of several contenders that judged it stale only one takes it —
+    // the others see ENOENT and settle against the winner's fresh lock on the
+    // retry. Deleting in place instead leaves a window in which a contender
+    // whose unlink lags erases a lock created AFTER its own decision, and both
+    // processes end up holding the dataDir.
+    await sweepTombstones(dataDir);
+    const tomb = join(dataDir, `${TOMBSTONE_PREFIX}${process.pid}.${randomBytes(4).toString("hex")}`);
+    try {
+      await rename(lockPath, tomb);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // captured by a contender first
+      // rename refused (an fs that does not offer it): fail closed rather than
+      // fall back to the delete-then-create race this replaces.
       throw new WalletError(
         "WALLET_DIR_LOCKED",
-        `Data dir is locked by another process (pid ${ownerPid}). ` +
-          "Two processes must not share a wallet dataDir — use distinct DEPIX_WALLET_DIR " +
-          "values (distinct wallets) or a single shared process.",
-        { details: { pid: ownerPid } }
+        `Could not break the stale lock at ${lockPath}: ${String((err as Error)?.message ?? err)}`,
+        { cause: err }
       );
     }
 
-    try {
-      await unlink(lockPath);
-    } catch {
-      // Someone else may have raced the cleanup; the retry below settles it.
+    if ((await readLock(tomb)) === staleContent) {
+      await unlink(tomb).catch(() => {});
+    } else {
+      // Not the file that was judged: a contender wrote a fresh lock between
+      // the read and the rename. Put it back — with link(2), which refuses to
+      // overwrite, so a third lock created meanwhile survives — and let the
+      // retry report the dataDir as held.
+      await link(tomb, lockPath).catch(() => {});
+      await unlink(tomb).catch(() => {});
     }
   }
 
