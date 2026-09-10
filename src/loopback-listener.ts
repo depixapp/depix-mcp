@@ -13,10 +13,14 @@
 // byte with the authorization server, so a busy port cannot be worked around by
 // moving — it is a hard, loud EADDRINUSE.
 //
-// "One shot" means one CALLBACK: the first request on the callback path is the
-// one, and the server closes as soon as it has answered. Requests to any other
-// path (a browser asking for /favicon.ico, say) get a 404 and do NOT consume
-// it — otherwise the favicon would win the race against the redirect.
+// "One shot" means one CALLBACK OF THIS LOGIN: the first request on the callback
+// path carrying the state this login minted is the one, and the server closes as
+// soon as it has answered. Everything else gets a 404 and does NOT consume it —
+// another path (a browser asking for /favicon.ico), and equally a hit on the
+// callback path with the wrong state or none. The port is fixed and 127.0.0.1 is
+// a trustworthy origin to a browser, so any page the operator happens to have
+// open can reach it with a no-CORS subresource; without the state check, one
+// such hit ends the ceremony and the genuine redirect lands on a closed socket.
 
 import { createServer } from "node:http";
 import type { LoopbackCallback, LoopbackListener, WaitForCallback } from "./login-flow.js";
@@ -34,7 +38,7 @@ export const waitForLoopbackCallback: WaitForCallback = (opts) =>
 
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${opts.port}`);
-      if (settled || url.pathname !== opts.path) {
+      if (settled || url.pathname !== opts.path || url.searchParams.get("state") !== opts.expectedState) {
         res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
         return;
       }
@@ -60,7 +64,13 @@ export const waitForLoopbackCallback: WaitForCallback = (opts) =>
       if (settled) return;
       settled = true;
       close();
-      abandon(new Error(`No sign-in reply arrived within ${Math.round(opts.timeoutMs / 1000)}s.`));
+      // Name the filter: a reply that did arrive without this login's state was
+      // ignored on purpose, and silence is otherwise indistinguishable from it.
+      abandon(
+        new Error(
+          `No sign-in reply carrying this login's state arrived within ${Math.round(opts.timeoutMs / 1000)}s.`,
+        ),
+      );
     }, opts.timeoutMs);
     timer.unref?.();
 

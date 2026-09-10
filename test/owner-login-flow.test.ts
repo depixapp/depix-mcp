@@ -156,6 +156,36 @@ describe("runOwnerLogin", () => {
     expect(h.out.join("")).toMatch(/state/i);
   });
 
+  it("hands the listener THIS login's state — what the socket filters decoys on", async () => {
+    // The one-shot listener drops any reply that does not carry this state, so
+    // a local page cannot spend the shot on `?error=access_denied` and abort
+    // the ceremony. It can only do that if the flow tells it the state.
+    let seen: string | undefined;
+    let authorizeUrl = "";
+    let release: ((q: URLSearchParams) => void) | undefined;
+    const h = harness({
+      waitForCallback: (opts) => {
+        seen = opts.expectedState;
+        return Promise.resolve({
+          callback: new Promise((resolve) => {
+            release = (q) => resolve({ query: q, respond: () => {} });
+          }),
+          close: () => {},
+        });
+      },
+      openBrowser: (url) => {
+        authorizeUrl = url;
+        const state = new URL(url).searchParams.get("state") ?? "";
+        setTimeout(() => release?.(new URLSearchParams({ code: "AUTHCODE", state })), 0);
+        return Promise.resolve(true);
+      },
+    });
+
+    expect(await runOwnerLogin(h.deps)).toBe(0);
+    expect(seen).toBe(new URL(authorizeUrl).searchParams.get("state"));
+    expect(seen).toBeTruthy();
+  });
+
   it("refuses on a headless machine and points at the sk_ path instead", async () => {
     const h = harness({ headless: true });
     expect(await runOwnerLogin(h.deps)).toBe(1);
