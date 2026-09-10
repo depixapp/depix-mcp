@@ -54,7 +54,12 @@ import {
   type NormalizedWithdraw,
   type WithdrawMode
 } from "./flows/withdraw.js";
-import { waitForDeposit as pollDeposit, waitForWithdrawal as pollWithdrawal, type WaitOptions } from "./flows/status.js";
+import {
+  isWithdrawTerminal,
+  waitForDeposit as pollDeposit,
+  waitForWithdrawal as pollWithdrawal,
+  type WaitOptions
+} from "./flows/status.js";
 import { PendingWithdrawals } from "./pending.js";
 import {
   Guardrails,
@@ -418,7 +423,10 @@ export interface ResumeSummary {
   rebroadcast: number;
   /** "requested" records re-POSTed with the same Idempotency-Key + re-validated. */
   reposted: number;
-  /** records that failed GCM authentication and were discarded (§3.2.9). */
+  /**
+   * Records dropped without signing: failed GCM authentication, or already
+   * terminal at the provider (§3.2.9).
+   */
   discarded: number;
   /** records that could not be resumed this pass. */
   failed: number;
@@ -2191,8 +2199,10 @@ export class DepixWallet {
    * throws — per-record failures are logged. "signed" records are re-broadcast
    * with the SAME bytes (never re-signed — the anti-double-pay invariant);
    * "requested" records re-POST with the same Idempotency-Key
-   * (authenticated replay) and re-run the full validation cadence. A record
-   * failing GCM authentication is discarded and never signed from.
+   * (authenticated replay) and re-run the full validation cadence, unless the
+   * replayed withdrawal is already terminal at the provider — that record is
+   * dropped without building or signing. A record failing GCM authentication
+   * is discarded and never signed from.
    */
   async resumePendingWithdrawals(): Promise<ResumeSummary> {
     const summary: ResumeSummary = {
@@ -2265,6 +2275,19 @@ export class DepixWallet {
             idempotencyKey: record.idempotencyKey,
             key
           });
+          // A "requested" record is held for as long as its own key is
+          // inactive, so the replayed response can describe a withdrawal the
+          // provider has since closed. Funding one spends DePix on a payout
+          // that will never happen, so read the live status before signing.
+          if (await this.withdrawalIsClosed(wire.withdrawalId, key)) {
+            await this.pending.remove(record.idempotencyKey).catch(() => {});
+            summary.discarded++;
+            this.logger.warn("pending withdrawal is already terminal upstream — dropped, not funded", {
+              idempotencyKey: record.idempotencyKey,
+              withdrawalId: wire.withdrawalId
+            });
+            continue;
+          }
           await this.processWithdrawResponse(wire, record.idempotencyKey);
           summary.reposted++;
         }
@@ -2646,6 +2669,26 @@ export class DepixWallet {
       // "signed" record UNTOUCHED for resume to re-broadcast (same bytes).
       await this.discardIfUnsigned(idempotencyKey);
       throw err;
+    }
+  }
+
+  /**
+   * Whether the provider already closed this withdrawal (expired, cancelled,
+   * refunded, errored or paid). Only the resume path asks: a withdrawal created
+   * moments ago cannot be closed. A status that cannot be read — or one this
+   * version does not know — answers false, so an unreachable endpoint or a new
+   * enum value never orphans a withdrawal the operator's DePix is owed to.
+   */
+  private async withdrawalIsClosed(withdrawalId: string, key: string): Promise<boolean> {
+    if (!withdrawalId) return false;
+    try {
+      return isWithdrawTerminal(await this.api.getWithdrawal(withdrawalId, { key }));
+    } catch (err) {
+      this.logger.warn("could not read a pending withdrawal's status — resuming as before", {
+        withdrawalId,
+        error: String((err as Error)?.message ?? err)
+      });
+      return false;
     }
   }
 

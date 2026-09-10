@@ -5,11 +5,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { base64 } from "@scure/base";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PendingWithdrawals, PENDING_WITHDRAWALS_FILE } from "../../src/wallet-engine/pending.js";
 import { DepixWallet } from "../../src/wallet-engine/wallet.js";
+import { TxBuilder } from "../../src/wallet-engine/engine/lwk.js";
 import { isDepixSdkError } from "../../src/wallet-engine/errors.js";
-import { mockFetch } from "./support/mock.js";
+import { mockFetch, type MockResponseSpec } from "./support/mock.js";
 
 const PASSPHRASE = "correct-horse-battery-staple";
 const KNOWN_MNEMONIC =
@@ -220,6 +221,133 @@ describe("resumePendingWithdrawals — anti-double-pay (§3.2.9)", () => {
       expect(await pendingCount(dataDir)).toBe(0);
     } finally {
       await wallet.close().catch(() => {});
+    }
+  });
+});
+
+// ─── resume of a "requested" record: never fund a withdrawal already closed ──
+//
+// A "requested" record survives every transient failure (lost response, 5xx,
+// 409, a crash) and is held for as long as its own key is inactive — days, per
+// the 2.8.6 contract. The provider can expire or cancel the withdrawal in that
+// time. Re-POSTing under the same Idempotency-Key then replays the original
+// response, and signing against it spends DePix on a payout that will never
+// happen.
+const DEPOSIT_LQ1 =
+  "lq1qqfk0uw9vlmqlggzs7cxmw49x8ks37l87udspmpt3ssgxjrkqqlww63xvus3c5gaz89r2kd393c4fvurwxf06qj87y2kd3vsln";
+const WITHDRAW_WIRE = {
+  withdrawalId: "w-resume",
+  depositAddress: DEPOSIT_LQ1,
+  depositAmountInCents: 500,
+  payoutAmountInCents: 490
+};
+
+interface ResumeHarness {
+  wallet: DepixWallet;
+  broadcasts: string[];
+  /** Scripts the wallet started building a payment to — empty means it never signed. */
+  built: string[];
+  statusReads: () => number;
+}
+
+async function openWithRequestedRecord(statusRead: MockResponseSpec): Promise<ResumeHarness> {
+  const broadcasts: string[] = [];
+  let statusReads = 0;
+  const { fetch } = mockFetch((req) => {
+    if (req.url.includes("/api/withdrawals/")) {
+      statusReads += 1;
+      return statusRead;
+    }
+    return { status: 200, json: { response: WITHDRAW_WIRE } };
+  });
+  const wallet = await DepixWallet.restore({
+    dataDir,
+    passphrase: PASSPHRASE,
+    mnemonic: KNOWN_MNEMONIC,
+    apiKey: "sk_live_x",
+    fetch,
+    sync: {
+      worker: false,
+      clientFactory: () => ({
+        fullScan: async () => undefined,
+        broadcast: async (tx: { toString(): string }) => {
+          broadcasts.push(tx.toString());
+          return FIXTURE_TXID;
+        },
+        broadcastTx: async (tx: { toString(): string }) => {
+          broadcasts.push(tx.toString());
+          return FIXTURE_TXID;
+        },
+        free: () => {}
+      })
+    }
+  });
+  const store = new PendingWithdrawals({ dataDir, passphrase: PASSPHRASE, saltB64: await saltOf(dataDir) });
+  await store.putRequested({
+    idempotencyKey: "idem-requested",
+    request: { pixKey: "k", taxNumber: "t", depositAmountInCents: 500 }
+  });
+
+  // The empty wallet has no UTXOs, so a resume that decides to fund fails at
+  // finish() — but only AFTER addRecipient. That call is the signal that the
+  // sign-and-broadcast cadence was entered at all.
+  const built: string[] = [];
+  const originalAddRecipient = TxBuilder.prototype.addRecipient;
+  vi.spyOn(TxBuilder.prototype, "addRecipient").mockImplementation(function (
+    this: InstanceType<typeof TxBuilder>,
+    addr,
+    sats,
+    asset
+  ) {
+    built.push(addr.scriptPubkey().toString());
+    return originalAddRecipient.call(this, addr, sats, asset);
+  });
+
+  return { wallet, broadcasts, built, statusReads: () => statusReads };
+}
+
+describe("resumePendingWithdrawals — a requested record is not funded blind (§3.2.9)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("REGRESSION: a withdrawal the provider already closed is dropped, not funded", async () => {
+    const h = await openWithRequestedRecord({ status: 200, json: { status: "expired" } });
+    try {
+      const summary = await h.wallet.resumePendingWithdrawals();
+      expect(summary).toEqual({ resumed: 0, rebroadcast: 0, reposted: 0, discarded: 1, failed: 0 });
+      expect(h.statusReads()).toBe(1);
+      expect(h.built).toEqual([]); // nothing was ever built, let alone signed
+      expect(h.broadcasts).toEqual([]);
+      expect(await pendingCount(dataDir)).toBe(0);
+    } finally {
+      await h.wallet.close().catch(() => {});
+    }
+  });
+
+  it("control: a live withdrawal is still funded exactly as before", async () => {
+    const h = await openWithRequestedRecord({ status: 200, json: { status: "pending" } });
+    try {
+      const summary = await h.wallet.resumePendingWithdrawals();
+      expect(summary.discarded).toBe(0);
+      expect(h.statusReads()).toBe(1);
+      // Entered the build (and failed there for lack of funds, as an empty
+      // wallet must) — the cadence ran, the record was not skipped.
+      expect(h.built).toHaveLength(1);
+      expect(summary.failed).toBe(1);
+    } finally {
+      await h.wallet.close().catch(() => {});
+    }
+  });
+
+  it("an unreadable status does not block the resume — the boot still re-drives it", async () => {
+    const h = await openWithRequestedRecord({ status: 404, json: { error: { code: "not_found" } } });
+    try {
+      const summary = await h.wallet.resumePendingWithdrawals();
+      expect(summary.discarded).toBe(0);
+      expect(h.built).toHaveLength(1);
+    } finally {
+      await h.wallet.close().catch(() => {});
     }
   });
 });
