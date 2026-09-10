@@ -13,6 +13,7 @@ import type { GuardrailIntent } from "../../src/wallet-engine/guardrails/guardra
 import {
   SideSwapMarket,
   SS_ERROR,
+  type SideSwapMarketDeps,
   type SwapPsetInspection
 } from "../../src/wallet-engine/convert/sideswap.js";
 import { FakeSideSwapClient } from "./support/sideswap-mock.js";
@@ -87,7 +88,12 @@ const okSigner = async (_p: string, validate: (i: SwapPsetInspection) => void): 
   return "SIGNED_PSET_B64";
 };
 
-function makeMarket(hooks: ConvertWalletHooks, client: FakeSideSwapClient, signer = okSigner, now = () => 0) {
+function makeMarket(
+  hooks: ConvertWalletHooks,
+  client: FakeSideSwapClient,
+  signer: SideSwapMarketDeps["signForeignPset"] = okSigner,
+  now = () => 0
+) {
   return new SideSwapMarket({ hooks, clientFactory: () => client, signForeignPset: signer, now });
 }
 
@@ -220,6 +226,56 @@ describe("execute() — fail-closed validation aborts before recording/broadcast
     expect(client.getQuoteCalls).toEqual(["Q1"]);
     expect(spies.record).toHaveLength(0);
     expect(client.takerSignCalls).toHaveLength(0);
+    stream.close();
+  });
+  it("a THIRD-ASSET input the dealer slipped in (neither side of the pair) aborts: no record, no taker_sign", async () => {
+    const client = new FakeSideSwapClient();
+    // The pair is honest — LBTC +5 for DEPIX -1000 — but the dealer also spends a
+    // USDT UTXO of ours (it blinded that output when it paid us) and keeps it.
+    // Only an all-asset bound sees it: recv and from each read a single key.
+    const thirdAssetSigner = async (
+      _p: string,
+      validate: (i: SwapPsetInspection) => void
+    ): Promise<string> => {
+      validate({
+        outputScriptsHex: [EXPECTED_SCRIPT],
+        netBalances: new Map([[LBTC, 5n], [DEPIX, -1000n], [ASSETS.USDT.id, -50_000_000n]])
+      });
+      return "NEVER";
+    };
+    const { hooks, spies } = makeHooks();
+    const market = makeMarket(hooks, client, thirdAssetSigner);
+    const { stream, quote } = await openStreamWithQuote(market, client);
+
+    await expect(stream.execute(quote)).rejects.toSatisfy((e) => isDepixSdkError(e, "SWAP_VALIDATION_FAILED"));
+    expect(spies.record).toHaveLength(0);
+    expect(client.takerSignCalls).toHaveLength(0);
+    stream.close();
+  });
+});
+
+describe("execute() — the signer learns which UTXOs were offered (§5.1/G3)", () => {
+  it("hands the signer exactly the UTXOs start_quotes was given, so an unoffered input has nothing to hide behind", async () => {
+    const client = new FakeSideSwapClient();
+    let offered: readonly { txid: string; vout: number }[] | undefined;
+    const capturingSigner = async (
+      _p: string,
+      validate: (i: SwapPsetInspection) => void,
+      offeredUtxos: readonly { txid: string; vout: number }[]
+    ): Promise<string> => {
+      offered = offeredUtxos;
+      validate(goodInspection);
+      return "SIGNED_PSET_B64";
+    };
+    const { hooks } = makeHooks();
+    const market = makeMarket(hooks, client, capturingSigner);
+    const { stream, quote } = await openStreamWithQuote(market, client);
+
+    await stream.execute(quote);
+
+    expect(client.startQuotesCalls).toHaveLength(1);
+    expect(offered).toEqual(client.startQuotesCalls[0]!.utxos);
+    expect(offered).toEqual([expect.objectContaining({ txid: "aa".repeat(32), vout: 0 })]);
     stream.close();
   });
 });

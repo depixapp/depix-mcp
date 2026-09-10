@@ -284,6 +284,10 @@ const MIN_RECV_TOLERANCE_SATS = 100n;
  * `tol` is 1% floored at MIN_RECV_TOLERANCE_SATS. A null inspection (read
  * failed) or a missing recv-asset key ABORTS here — the SDK has no human at a
  * preview screen, so the amount check is the only confirmation of value (§5.1/G3).
+ * OUTFLOW (FAIL-CLOSED): every asset that leaves the wallet is bounded — the
+ * from-asset at `sendAmountSats` plus a network-fee slack, and any asset outside
+ * the pair at zero, so the dealer cannot bundle unrelated UTXOs of ours into a
+ * swap whose two quoted sides look exactly right.
  *
  * @returns the actual recv-asset net (base units) the PSET credits us — the
  * post-fee amount the wallet will really receive; callers surface this instead
@@ -374,6 +378,21 @@ export function assertSwapPsetPaysAndBalances(
         "failing closed (§5.1/G3 change-diversion guard, no human at the preview screen)."
     );
   }
+  // NON-PAIR ASSET BOUND (§5.1/G3 hardening) — the two checks above each read a
+  // single key, leaving every asset outside the pair free to drain. The dealer
+  // knows the blinding factors of anything it ever paid this wallet (it built and
+  // blinded those outputs), so it can add such a UTXO as an extra input, pay the
+  // quoted recv and keep it. No slack: `selectSwapUtxos` offers only from-asset
+  // UTXOs, and when the from-asset is not L-BTC the network fee is a separate
+  // dealer-funded output, so an honest PSET never spends a non-pair asset.
+  for (const [assetId, assetNet] of inspection.netBalances) {
+    if (assetNet >= 0n) continue;
+    if (assetIdEquals(assetId, expect.fromAssetId) || assetIdEquals(assetId, expect.recvAssetId)) continue;
+    throw validationFailed(
+      `PSET spends ${-assetNet} of asset ${assetId}, which is neither side of the swap — ` +
+        "failing closed (§5.1/G3, no human at the preview screen)."
+    );
+  }
   return net;
 }
 
@@ -460,6 +479,114 @@ export function selectSwapUtxos(
   return { selected, covered };
 }
 
+// ─── offered-input bound: the dealer picks the PSET's inputs (§5.1/G3) ──────
+
+/** A UTXO reference — all the offered/spent comparison needs. */
+export interface SwapOutpointRef {
+  txid: string;
+  vout: number;
+}
+
+/** Canonical outpoint key ("txid:vout", lowercase hex) for set comparison. */
+export function outpointKey(txid: string, vout: number): string {
+  return `${txid.toLowerCase()}:${vout}`;
+}
+
+interface LwkTxidLike {
+  toString(): string;
+  free?(): void;
+}
+interface LwkPsetInputLike {
+  previousTxid(): LwkTxidLike;
+  previousVout(): number;
+  free?(): void;
+}
+interface LwkPsetInputsLike {
+  inputs(): LwkPsetInputLike[];
+}
+
+/**
+ * The outpoints a PSET spends, or null when they could not be read — the
+ * fail-closed signal (§5.1/G3), never to be read as "spends nothing". One
+ * unreadable input is enough: it is exactly the input an attacker would want
+ * unreadable.
+ */
+export function readPsetInputOutpoints(pset: LwkPsetInputsLike): string[] | null {
+  let inputs: LwkPsetInputLike[];
+  try {
+    inputs = pset.inputs();
+  } catch {
+    return null;
+  }
+  const outpoints: string[] = [];
+  let unreadable = false;
+  for (const input of inputs) {
+    let txid: LwkTxidLike | undefined;
+    try {
+      txid = input.previousTxid();
+      outpoints.push(outpointKey(txid.toString(), input.previousVout()));
+    } catch {
+      unreadable = true;
+    } finally {
+      try {
+        txid?.free?.();
+      } catch {
+        /* best effort */
+      }
+      try {
+        input.free?.();
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+  return unreadable ? null : outpoints;
+}
+
+/** The wallet's own unspent outpoints, or null when they could not be read (fail-closed). */
+function readWalletOutpoints(wollet: LwkWolletUtxos): Set<string> | null {
+  let raw: LwkUtxoLike[];
+  try {
+    raw = wollet.utxos();
+  } catch {
+    return null;
+  }
+  const outpoints = new Set<string>();
+  for (const u of raw) {
+    try {
+      const op = u.outpoint();
+      outpoints.add(outpointKey(op.txid().toString(), op.vout()));
+    } catch {
+      return null; // a UTXO missing from this set would be one the guard waves through
+    }
+  }
+  return outpoints;
+}
+
+/**
+ * Refuse a swap PSET that spends a wallet UTXO we never put on the table. The
+ * dealer builds the PSET and knows the blinding factors of every output it ever
+ * paid us, and `pset.addDetails` attaches derivation data to every wallet input
+ * it carries — so without this bound the ephemeral signer signs whichever of our
+ * UTXOs the dealer chose to include. Inputs that are not ours are the dealer's
+ * own side of the swap and are left alone.
+ */
+export function assertSwapSpendsOnlyOfferedUtxos(
+  spentOutpoints: readonly string[],
+  walletOutpoints: ReadonlySet<string>,
+  offered: readonly SwapOutpointRef[]
+): void {
+  const offeredOutpoints = new Set(offered.map((u) => outpointKey(u.txid, u.vout)));
+  for (const outpoint of spentOutpoints) {
+    if (!walletOutpoints.has(outpoint)) continue;
+    if (offeredOutpoints.has(outpoint)) continue;
+    throw validationFailed(
+      `PSET spends our UTXO ${outpoint}, which was not offered for this swap — ` +
+        "failing closed (§5.1/G3, no human at the preview screen)."
+    );
+  }
+}
+
 // ─── public quote/execute API (§2.3, §5.1) ───────────────────────────────────
 
 export interface SwapQuoteParams {
@@ -511,7 +638,9 @@ export interface NextQuoteOptions {
 
 type ForeignPsetSigner = (
   psetB64: string,
-  validate: (inspection: SwapPsetInspection) => void
+  validate: (inspection: SwapPsetInspection) => void,
+  /** The UTXOs handed to start_quotes — the only wallet inputs this PSET may spend. */
+  offered: readonly SwapOutpointRef[]
 ) => Promise<string>;
 
 /**
@@ -529,7 +658,7 @@ export function resolveQuoteStream(quote: SideSwapQuote): SwapQuoteStream | unde
 
 /** Real foreign-PSET signer (addDetails → validate → sign → finalize). */
 export function makeForeignPsetSigner(hooks: ConvertWalletHooks): ForeignPsetSigner {
-  return async (psetB64, validate) => {
+  return async (psetB64, validate, offered) => {
     const wollet = await hooks.ensureWollet();
     let pset: InstanceType<typeof Pset>;
     try {
@@ -559,6 +688,14 @@ export function makeForeignPsetSigner(hooks: ConvertWalletHooks): ForeignPsetSig
           { cause: err }
         );
       }
+      const spent = readPsetInputOutpoints(pset as unknown as LwkPsetInputsLike);
+      const walletOutpoints = readWalletOutpoints(wollet as unknown as LwkWolletUtxos);
+      if (spent === null || walletOutpoints === null) {
+        throw validationFailed(
+          "could not read the swap PSET's inputs against the wallet — failing closed (§5.1/G3)."
+        );
+      }
+      assertSwapSpendsOnlyOfferedUtxos(spent, walletOutpoints, offered);
       const inspection = inspectSwapPset(pset as unknown as LwkPsetLike, wollet as unknown as LwkWolletLike);
       validate(inspection); // throws SWAP_VALIDATION_FAILED (fail-closed) — BEFORE signing
       psetTakenBySigner = true; // signWithEphemeralSigner → signer.sign() consumes `pset`
@@ -592,6 +729,8 @@ interface SwapQuoteStreamDeps {
   requestedAmountSats: bigint;
   receiveAddress: string;
   expectedScriptHex: string;
+  /** The UTXOs start_quotes was given — the swap PSET may spend no other input of ours. */
+  offeredUtxos: readonly SwapOutpointRef[];
   signForeignPset: ForeignPsetSigner;
   now: () => number;
 }
@@ -731,17 +870,21 @@ export class SwapQuoteStream {
       // Captured by the validate callback: the actual post-fee recv the PSET
       // credits us (SideSwap's quoted recv is pre-fee — see declaredFeesSats).
       let actualRecvSats: bigint | null = null;
-      const signedPset = await signForeignPset(pset, (inspection) => {
-        actualRecvSats = assertSwapPsetPaysAndBalances(inspection, {
-          expectedScriptHex,
-          recvAssetId,
-          recvAmountSats: quote.recvAmountSats,
-          fromAssetId,
-          sendAmountSats: quote.sendAmountSats,
-          declaredFeesSats: quote.serverFeeSats + quote.fixedFeeSats,
-          feeAssetId: quote.feeAssetId
-        });
-      });
+      const signedPset = await signForeignPset(
+        pset,
+        (inspection) => {
+          actualRecvSats = assertSwapPsetPaysAndBalances(inspection, {
+            expectedScriptHex,
+            recvAssetId,
+            recvAmountSats: quote.recvAmountSats,
+            fromAssetId,
+            sendAmountSats: quote.sendAmountSats,
+            declaredFeesSats: quote.serverFeeSats + quote.fixedFeeSats,
+            feeAssetId: quote.feeAssetId
+          });
+        },
+        this.deps.offeredUtxos
+      );
 
       // The ForeignPsetSigner contract REQUIRES validate() to run before it
       // signs (fail-closed, §5.1). The production signer honors it, but a
@@ -897,6 +1040,7 @@ export class SideSwapMarket {
       requestedAmountSats: params.amountSats,
       receiveAddress,
       expectedScriptHex,
+      offeredUtxos: selected,
       signForeignPset: this.signForeignPset,
       now: this.now
     });

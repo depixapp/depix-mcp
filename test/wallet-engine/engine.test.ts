@@ -7,7 +7,10 @@
 //   2. restore golden — mnemonic `abandon…about` derives a known addr[0];
 //   3. `Pset.addDetails` stays exported AND callable (DePix-requested export,
 //      load-bearing for the SideSwap/peg-out flows of PR4+ — memory
-//      `lwk_wasm DePix dependency`, extended to lwk_node per SPIKE risk 5).
+//      `lwk_wasm DePix dependency`, extended to lwk_node per SPIKE risk 5);
+//   4. `Pset.inputs()` still reports each input's outpoint — the swap validator
+//      compares them against the UTXOs we offered the dealer, and a reader that
+//      stopped working would fail every swap closed.
 import { describe, expect, it } from "vitest";
 import {
   ASSETS,
@@ -38,6 +41,11 @@ const GOLDEN_ADDR_0 =
 // Minimal empty PSET (from the F3 spike) — enough to prove addDetails is
 // callable against a real Wollet.
 const EMPTY_PSET_B64 = "cHNldP8BAgQCAAAAAQQBAAEFAQABBgEDAfsEAgAAAAA=";
+// The same PSET with one input added: prevout txid 01..20 in internal order,
+// vout 7. An empty PSET proves nothing about the input reader.
+const ONE_INPUT_PSET_B64 =
+  "cHNldP8BAgQCAAAAAQQBAQEFAQABBgEDAfsEAgAAAAABDiABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAEPBAcAAAAA";
+const ONE_INPUT_TXID = "201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201";
 
 describe("lwk_node engine (spec §2.1)", () => {
   it("descriptor golden: fixed mnemonic derives the known CT descriptor", () => {
@@ -67,6 +75,14 @@ describe("lwk_node engine (spec §2.1)", () => {
     const pset = new lwk.Pset(EMPTY_PSET_B64);
     expect(() => pset.addDetails(wollet)).not.toThrow();
     wollet.free();
+  });
+
+  it("bump guardian: pset.inputs() still reports each input's outpoint", () => {
+    expect(typeof lwk.Pset.prototype.inputs).toBe("function");
+    const inputs = new lwk.Pset(ONE_INPUT_PSET_B64).inputs();
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.previousTxid().toString()).toBe(ONE_INPUT_TXID);
+    expect(inputs[0]!.previousVout()).toBe(7);
   });
 
   it("normalizeMnemonic trims, collapses whitespace and lowercases (frontend parity)", () => {
