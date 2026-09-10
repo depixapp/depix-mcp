@@ -1,9 +1,10 @@
 // Redacting logger (spec §3.2). Hard rule: the caller's bearer credential never
-// appears in any log line. A defense-in-depth redaction filter strips both
-// credential shapes — sk_-prefixed API keys and WorkOS OAuth JWTs — from
-// anything logged, and the call sites only ever pass safe fields (request id,
-// tool name, method/path, HTTP status, error code) — never the Authorization
-// header or request/response bodies.
+// appears in any log line. A defense-in-depth redaction filter strips every
+// secret shape this server handles — sk_-prefixed API keys, WorkOS OAuth JWTs
+// and the operator's op_ authorization code — from anything logged, and the
+// call sites only ever pass safe fields (request id, tool name, method/path,
+// HTTP status, error code) — never the Authorization header or request/response
+// bodies.
 //
 // All output goes to STDERR on purpose: in stdio transport mode STDOUT is the
 // JSON-RPC channel, so writing logs there would corrupt the protocol.
@@ -19,9 +20,16 @@ const SK_TOKEN_RE = /sk_[A-Za-z0-9._-]{8,}/g;
 // log line. Anchored on `eyJ` so ordinary dotted paths are never touched.
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 
-/** Replace any DePix App bearer credential (sk_ key or WorkOS JWT) with a mask. */
+// The human operator's authorization code (op_…), which register_account sends
+// to open an account in their name. It is not a bearer credential, but it
+// arrives here the same ways one does — a tool argument, DEPIX_OPERATOR_TOKEN —
+// so it is masked too. The lookbehind keeps ordinary identifiers that merely
+// end in "op_" (sync_loop_restarted, prop_changed) intact.
+const OP_TOKEN_RE = /(?<![A-Za-z0-9])op_[A-Za-z0-9._-]{8,}/g;
+
+/** Replace any DePix App credential (sk_ key, WorkOS JWT, operator op_ code) with a mask. */
 export function redact(value: string): string {
-  return value.replace(SK_TOKEN_RE, "sk_***").replace(JWT_TOKEN_RE, "eyJ***");
+  return value.replace(SK_TOKEN_RE, "sk_***").replace(JWT_TOKEN_RE, "eyJ***").replace(OP_TOKEN_RE, "op_***");
 }
 
 export type LogFields = Record<string, unknown>;

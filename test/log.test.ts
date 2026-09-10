@@ -44,6 +44,25 @@ describe("redact (acceptance ⊆ redaction)", () => {
     expect(out).not.toContain("SIGSIGSIG_secret");
   });
 
+  // The human operator's op_ authorization code registers accounts in their
+  // name. It reaches this process as a tool argument or DEPIX_OPERATOR_TOKEN,
+  // so it must not survive in a log line either.
+  it("strips the operator's op_ code from log lines", () => {
+    const token = "op_01JQZ8KHRC4V2N6P7T9WXYZABC";
+    const out = redact(`register_account operator_token=${token} attempt=1`);
+    expect(out).not.toContain(token);
+    expect(out).toContain("op_***");
+  });
+
+  it("redacts an op_ code embedded in JSON", () => {
+    const out = redact(JSON.stringify({ operator_token: "op_SECRETSECRETSECRET" }));
+    expect(out).not.toContain("SECRETSECRETSECRET");
+  });
+
+  it("leaves words that merely END in op_ alone (loop_, prop_, …)", () => {
+    expect(redact("event=sync_loop_restarted prop_changed=1")).toBe("event=sync_loop_restarted prop_changed=1");
+  });
+
   it("does not touch ordinary dotted paths (JWT redaction is anchored on eyJ)", () => {
     expect(redact("GET /api/checkouts/chk_1.foo.bar ok")).toBe("GET /api/checkouts/chk_1.foo.bar ok");
   });
