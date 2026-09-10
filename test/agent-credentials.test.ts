@@ -2,10 +2,13 @@
 //   - the sk_ keys are sealed at rest — agent-credentials.json is unreadable
 //     without the passphrase, and the wrong passphrase fails the GCM tag;
 //   - the default deps persist + activate so the SAME session's resolver serves
-//     the new key at once (no restart), and the env key still wins when set.
+//     the new key at once (no restart), and the env key still wins when set;
+//   - the account tools sit behind the SAME origin allowlist as the gateway
+//     client, so an off-allowlist DEPIX_API_BASE never receives the operator's
+//     op_ code or a key derived from this wallet.
 
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentCredentialStore } from "../src/wallet-engine/agent/credential-store.js";
@@ -45,6 +48,50 @@ describe("AgentCredentialStore (§9.2)", () => {
     const store = new AgentCredentialStore({ dataDir: dir, passphrase: PASS });
     await store.save({ testKey: "sk_test_A", liveKey: "sk_live_B", active: "live" });
     expect(AgentCredentialStore.activeKey((await store.load())!)).toBe("sk_live_B");
+  });
+});
+
+describe("the origin allowlist gates the account tools too (§3.2)", () => {
+  const ROGUE = "https://staging.not-depix.example";
+  const vault = () => ({ env: { DEPIX_AGENT_DIR: dir, DEPIX_AGENT_PASSPHRASE: PASS } as NodeJS.ProcessEnv });
+
+  it("refuses to open OR create the identity off the allowlist — nothing is signed, nothing is written", async () => {
+    const deps = buildAgentToolDeps({
+      resolver: new CredentialResolver({}),
+      apiBase: ROGUE,
+      getWallet: async () => null,
+      vault: vault(),
+    });
+
+    // Every account tool that talks to the API starts at one of these two.
+    await expect(deps.openAgent()).rejects.toMatchObject({ code: "config_error" });
+    await expect(deps.createAgent()).rejects.toMatchObject({ code: "config_error" });
+    // The refusal lands BEFORE the identity exists: no keypair to sign with,
+    // so the op_ code and the rail's blinding key have nowhere to go.
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("names the misconfigured origin, and never the base's path or credentials", async () => {
+    const deps = buildAgentToolDeps({
+      resolver: new CredentialResolver({}),
+      apiBase: `${ROGUE}/api/v2`,
+      getWallet: async () => null,
+      vault: vault(),
+    });
+    await expect(deps.openAgent()).rejects.toMatchObject({
+      code: "config_error",
+      data: { origin: ROGUE },
+    });
+  });
+
+  it("the allowlisted base is untouched — an empty dir is still 'no identity yet'", async () => {
+    const deps = buildAgentToolDeps({
+      resolver: new CredentialResolver({}),
+      apiBase: "https://api.depixapp.com",
+      getWallet: async () => null,
+      vault: vault(),
+    });
+    expect(await deps.openAgent()).toBeNull();
   });
 });
 

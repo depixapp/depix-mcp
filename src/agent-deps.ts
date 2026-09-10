@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { agentNotInitialized, type AgentToolDeps, type AgentWalletLike, type KeyActivation } from "./agent-tools.js";
 import { ToolError } from "./wallet-engine/mcp/errors.js";
+import { isAllowedApiOrigin } from "./config.js";
 import { withNextAction } from "./next-action.js";
 import type { CredentialResolver } from "./credentials.js";
 import type { UnlockStoreDeps } from "./wallet-engine/store/unlock-store.js";
@@ -85,6 +86,30 @@ export interface BuildAgentToolDepsOptions {
 
 export function buildAgentToolDeps(opts: BuildAgentToolDepsOptions): AgentToolDeps {
   const { resolver, apiBase, getWallet, vault } = opts;
+  // The gateway client's fail-closed gate (config.ts ALLOWED_API_ORIGINS),
+  // applied to the account tools as well. They carry what no other client
+  // carries — the operator's op_ code and the DePix rail's blinding key, which
+  // is a viewing key over that address's receipts — so an off-allowlist base is
+  // refused here, before the identity that would sign the request is even
+  // opened. Every account tool that reaches the API starts at one of the two
+  // below.
+  const originAllowed = isAllowedApiOrigin(apiBase);
+  const requireAllowedOrigin = (): void => {
+    if (originAllowed) return;
+    let origin: string;
+    try {
+      origin = new URL(apiBase).origin;
+    } catch {
+      origin = "invalid";
+    }
+    throw new ToolError(
+      "DePix App MCP is misconfigured: DEPIX_API_BASE points to an origin that is not allowlisted. The account " +
+        "tools are refused before any network call, so nothing they would send — the operator's op_ code " +
+        "included — can reach that host.",
+      "config_error",
+      { data: { origin } },
+    );
+  };
   const agentOptions = async () => {
     const passphrase = await resolveAgentPassphrase(vault);
     return {
@@ -107,6 +132,7 @@ export function buildAgentToolDeps(opts: BuildAgentToolDepsOptions): AgentToolDe
   return {
     getWallet,
     openAgent: async () => {
+      requireAllowedOrigin();
       const { DepixAgent } = await import("./wallet-engine/agent.js");
       try {
         return await DepixAgent.open(await agentOptions());
@@ -118,6 +144,7 @@ export function buildAgentToolDeps(opts: BuildAgentToolDepsOptions): AgentToolDe
       }
     },
     createAgent: async () => {
+      requireAllowedOrigin();
       const { DepixAgent } = await import("./wallet-engine/agent.js");
       return DepixAgent.create(await agentOptions());
     },
