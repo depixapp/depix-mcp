@@ -294,6 +294,45 @@ describe("swap PSET inputs must be UTXOs we offered (§5.1/G3)", () => {
     ).rejects.toThrow("VALIDATION_REACHED");
     wollet.free();
   });
+
+  it("FAIL-CLOSED end to end: a wallet UTXO we never offered is refused before validate()", async () => {
+    // The negative twin of the case above, and the only cover the production
+    // wiring has: patching utxos() on the instance makes the PSET's single input
+    // ours (addDetails checks instanceof, not the method), so the bound must
+    // abort here rather than let the offer go unchecked.
+    const wollet = buildWollet(
+      descriptorFromMnemonic(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+      )
+    );
+    (wollet as unknown as { utxos: () => unknown[] }).utxos = () => [
+      {
+        outpoint: () => ({
+          txid: () => ({
+            toString: () => "201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201"
+          }),
+          vout: () => 7
+        })
+      }
+    ];
+    const hooks = {
+      ensureWollet: async () => wollet,
+      decryptMnemonic: async () => {
+        throw new Error("nothing may be signed in this test");
+      }
+    } as unknown as ConvertWalletHooks;
+
+    await expect(
+      makeForeignPsetSigner(hooks)(
+        ONE_INPUT_PSET_B64,
+        () => {
+          throw new Error("VALIDATION_REACHED");
+        },
+        []
+      )
+    ).rejects.toThrow(/not offered/);
+    wollet.free();
+  });
 });
 
 describe("assertPegOutRecipient — peg-out output pin (§5.2)", () => {
