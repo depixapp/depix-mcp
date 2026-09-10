@@ -105,8 +105,10 @@ export const getAddressInput = {
     .min(0)
     .optional()
     .describe(
-      "Advanced: derive a specific descriptor index. Omit for a FRESH, unused receive address " +
-        "(recommended — the SDK guarantees no on-chain reuse across calls).",
+      "Advanced: derive a specific descriptor index. Must stay within 20 of the wallet's own " +
+        "frontier — further out, a rescan cannot rediscover the address and a payment to it " +
+        "would be invisible. Omit for a FRESH, unused receive address (recommended — the SDK " +
+        "guarantees no on-chain reuse across calls).",
     ),
 } as const;
 

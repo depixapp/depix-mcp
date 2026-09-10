@@ -287,6 +287,42 @@ describe("fresh receive address per call (spec §3.1, decision 2026-07-10)", () 
     expect(await store.readScanHint()).toBe(2);
   });
 
+  it("refuses an explicit index a degraded scan could never reach", async () => {
+    // The explicit-index path deliberately leaves the coverage floor where it
+    // is, so an index far past the frontier hands out an address that a
+    // degraded (gap-limit) scan cannot rediscover: a payer funds it, it
+    // confirms on chain, and balances/transactions keep reporting nothing.
+    // The reachable ceiling is the frontier plus the vanilla gap limit.
+    const wallet = track(
+      await DepixWallet.restore({ dataDir, passphrase: PASSPHRASE, mnemonic: KNOWN_MNEMONIC })
+    );
+    const store = new UpdateStore(dataDir);
+    expect(await wallet.getReceiveAddress({ index: 0 })).toBe(GOLDEN_ADDR_0);
+    expect(await wallet.getReceiveAddress({ index: 20 })).toMatch(/^lq1/);
+    await expect(wallet.getReceiveAddress({ index: 21 })).rejects.toSatisfy((err: unknown) =>
+      isDepixSdkError(err, "INVALID_ARGUMENT")
+    );
+    await expect(wallet.getReceiveAddress({ index: 500_000 })).rejects.toSatisfy((err: unknown) =>
+      isDepixSdkError(err, "INVALID_ARGUMENT")
+    );
+    // Reading the frontier to bound the index must not move it.
+    expect(await store.readScanHint()).toBe(0);
+  });
+
+  it("the reachable ceiling follows the frontier as addresses are handed out", async () => {
+    const wallet = track(
+      await DepixWallet.restore({ dataDir, passphrase: PASSPHRASE, mnemonic: KNOWN_MNEMONIC })
+    );
+    const store = new UpdateStore(dataDir);
+    await wallet.getReceiveAddress(); // index 0 → floor 1
+    await wallet.getReceiveAddress(); // index 1 → floor 2
+    expect(await wallet.getReceiveAddress({ index: 22 })).toMatch(/^lq1/);
+    await expect(wallet.getReceiveAddress({ index: 23 })).rejects.toSatisfy((err: unknown) =>
+      isDepixSdkError(err, "INVALID_ARGUMENT")
+    );
+    expect(await store.readScanHint()).toBe(2);
+  });
+
   it("concurrent getReceiveAddress() calls never collide (per-instance mutex)", async () => {
     const wallet = track(
       await DepixWallet.restore({ dataDir, passphrase: PASSPHRASE, mnemonic: KNOWN_MNEMONIC })
