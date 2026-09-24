@@ -17,7 +17,7 @@ const FAKE_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  const readFileSync = ((path, ...rest) =>
+  const readFileSync = ((path: unknown, ...rest: unknown[]) =>
     path === "/proc/sys/kernel/random/boot_id"
       ? `${FAKE_UUID}\n`
       : (actual.readFileSync as (...a: unknown[]) => unknown)(path, ...rest)) as typeof actual.readFileSync;

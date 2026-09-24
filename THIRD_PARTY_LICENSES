@@ -442,7 +442,7 @@ SPDX (declared in package.json): MIT
     SOFTWARE
 
 ==============================================================================
-@types/node@26.3.0
+@types/node@26.4.0
 SPDX (declared in package.json): MIT
 ==============================================================================
 
@@ -3946,7 +3946,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-qs@6.15.3
+qs@6.16.0
 SPDX (declared in package.json): BSD-3-Clause
 ==============================================================================
 
@@ -5066,7 +5066,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-viem@2.55.19
+viem@2.56.1
 SPDX (declared in package.json): MIT
 ==============================================================================
 

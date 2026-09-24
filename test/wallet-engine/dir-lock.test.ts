@@ -32,7 +32,7 @@ vi.mock("node:os", async (importOriginal) => {
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  const readFileSync = ((path, ...rest) => {
+  const readFileSync = ((path: unknown, ...rest: unknown[]) => {
     if (path === "/proc/sys/kernel/random/boot_id") {
       const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
       err.code = "EACCES";
