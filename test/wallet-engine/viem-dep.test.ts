@@ -1,7 +1,7 @@
 // viem-as-a-regular-dependency invariant (G5 — Boltz stablecoin EVM is IN the F3
 // MVP). This INVERTS the pre-PR5b `no-viem` invariant: viem is now a REGULAR
 // dependency, pinned exactly, and installed. What still must hold:
-//   1. viem is a top-level `dependencies` entry pinned EXACTLY at 2.55.19 (no
+//   1. viem is a top-level `dependencies` entry pinned EXACTLY at PINNED_VIEM (no
 //      caret/tilde; NOT under optionalDependencies/devDependencies — G5/§2.2).
 //   2. viem is actually installed in node_modules + the lockfile tree.
 //   3. The Lightning-send path (client/submarine/reverse/refund) NEVER statically
@@ -10,6 +10,10 @@
 //      backs the STABLECOIN_DEPS_MISSING defense.
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+
+// Bumping viem means updating this on purpose — the tripwire exists so a bump is
+// never silent.
+const PINNED_VIEM = "2.56.1";
 
 const rootUrl = new URL("../../", import.meta.url); // package root (test/wallet-engine/ is two levels down)
 const read = (rel: string): string => readFileSync(new URL(rel, rootUrl), "utf8");
@@ -21,8 +25,8 @@ describe("viem is a regular, exactly-pinned dependency (G5)", () => {
     devDependencies?: Record<string, string>;
   };
 
-  it("declares viem under dependencies pinned exactly at 2.55.19", () => {
-    expect(pkg.dependencies?.viem).toBe("2.55.19");
+  it(`declares viem under dependencies pinned exactly at ${PINNED_VIEM}`, () => {
+    expect(pkg.dependencies?.viem).toBe(PINNED_VIEM);
   });
 
   it("does NOT declare viem as optional or dev (it is a hard runtime dep now)", () => {
@@ -35,7 +39,7 @@ describe("viem is a regular, exactly-pinned dependency (G5)", () => {
     const lock = JSON.parse(read("package-lock.json")) as {
       packages?: Record<string, { version?: string }>;
     };
-    expect(lock.packages?.["node_modules/viem"]?.version).toBe("2.55.19");
+    expect(lock.packages?.["node_modules/viem"]?.version).toBe(PINNED_VIEM);
   });
 });
 
