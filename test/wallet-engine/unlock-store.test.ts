@@ -48,7 +48,7 @@ function fakeKeychain(): { run: CommandRunner; calls: { command: string; args: s
     calls.push({ command, args: [...args], input });
     const account = accountOf(args);
     const empty: CommandResult = { code: null, stdout: "", stderr: "" };
-    if (command === "security") {
+    if (command === "/usr/bin/security") {
       if (args[0] === "add-generic-password") {
         const w = args.indexOf("-w");
         vault.set(account, args[w + 1]!);
@@ -85,7 +85,7 @@ function fakeKeychain(): { run: CommandRunner; calls: { command: string; args: s
 describe("keychainCommand", () => {
   it("builds macOS `security` argv with the base64 value in -w", () => {
     const cmd = keychainCommand("darwin", "store", DATA_DIR, "YmFzZTY0")!;
-    expect(cmd.command).toBe("security");
+    expect(cmd.command).toBe("/usr/bin/security");
     expect(cmd.args).toContain("add-generic-password");
     expect(cmd.args[cmd.args.indexOf("-w") + 1]).toBe("YmFzZTY0");
     expect(cmd.args[cmd.args.indexOf("-a") + 1]).toBe(DATA_DIR);
@@ -100,6 +100,18 @@ describe("keychainCommand", () => {
 
   it("has no keychain CLI for other platforms", () => {
     expect(keychainCommand("win32", "store", DATA_DIR, "x")).toBeNull();
+  });
+
+  it("runs macOS `security` by absolute path for store, read and delete (no PATH lookup)", () => {
+    for (const op of ["store", "read", "delete"] as const) {
+      expect(keychainCommand("darwin", op, DATA_DIR, "eA==")!.command).toBe("/usr/bin/security");
+    }
+  });
+
+  it("runs Linux `secret-tool` by name for store, read and delete", () => {
+    for (const op of ["store", "read", "delete"] as const) {
+      expect(keychainCommand("linux", op, DATA_DIR, "eA==")!.command).toBe("secret-tool");
+    }
   });
 });
 
