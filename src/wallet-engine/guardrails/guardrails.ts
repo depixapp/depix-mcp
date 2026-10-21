@@ -19,7 +19,7 @@
 //   - state AUTHENTICATION with AES-256-GCM on the seed-store key + a SEED-BOUND
 //     anchor (marker + monotonic epoch) in wallet.json's authenticated envelope
 //     (§4.5). Missing/corrupt state WITH the marker present → fail-closed, window
-//     treated as FULL. The marker/epoch cannot be stripped or rolled back without
+//     treated as FULL. The marker/epoch cannot be stripped or edited without
 //     the passphrase (they are covered by the seed's GCM AAD — seed-store.ts), so:
 //       * stripping the marker to fake a fresh wallet bricks signing, not resets;
 //       * replaying an older state ciphertext fails the epoch match → fail-closed.
@@ -87,7 +87,7 @@ interface StateFileV2 {
  * monotonic epoch; `advance()` bumps the epoch (and sets the marker) INSIDE the
  * seed's authenticated envelope, returning the new epoch. Because the anchor is
  * covered by the seed's GCM tag, an injected agent cannot strip the marker (it
- * bricks seed decryption) nor roll the epoch back (it has no passphrase), so an
+ * bricks seed decryption) nor edit the epoch (it has no passphrase), so an
  * old replayed state carries a stale epoch and is rejected.
  */
 export interface GuardrailAnchorStore {
@@ -115,8 +115,9 @@ interface WindowLoad {
   entries: StateEntry[];
   /**
    * Fail-closed = treat the rolling window as FULL (§4.5). Triggered by: missing
-   * state WITH the marker set, corrupt/wrong-key state WITH the marker set, or a
-   * state whose epoch does not match the seed-bound anchor (replay/rollback).
+   * state WITH the marker set, corrupt/wrong-key state WITH the marker set, a
+   * state whose epoch does not match the seed-bound anchor (replay/rollback), or
+   * an anchor epoch below one this process already saw (wallet.json put back).
    */
   failClosed: boolean;
   /** Whether the wallet has ever recorded a spend (seed-bound marker). */
@@ -135,6 +136,11 @@ export class Guardrails {
   // never lose entries (PR1 — kept verbatim). Defense in depth beyond the
   // wallet-level opMutex, so the accumulator is correct for ANY caller.
   private readonly writeMutex = new Mutex();
+  // The highest anchor epoch this process has read or written. An older
+  // wallet.json put back together with its own state file is authentic and the
+  // two epochs match again, so only this mark exposes the rollback. Memory only:
+  // a restart trusts whatever is on disk.
+  private highWaterEpoch = 0;
   // Immutable in runtime (G9) — set once from the resolved config; no method
   // mutates them, there is no update path an injected LLM could reach.
   readonly perTxLimitBrlCents: number;
@@ -276,6 +282,9 @@ export class Guardrails {
       //   * a crash BETWEEN the two writes leaves anchor.epoch > state.epoch →
       //     the next read fails CLOSED (safe), never a bypass.
       const epoch = await this.anchor.advance();
+      // Reads alone would leave the mark one behind: files put back right after
+      // this spend carry the epoch that was read just before the advance.
+      this.highWaterEpoch = Math.max(this.highWaterEpoch, epoch);
       const plaintext = JSON.stringify({ version: STATE_VERSION, epoch, entries } satisfies StateFileV2);
       const envelope = await encryptState(plaintext, await this.stateKey());
       await ensureDir(this.dataDir);
@@ -306,7 +315,18 @@ export class Guardrails {
   }
 
   private async loadWindow(): Promise<WindowLoad> {
+    // The mark as it stood before this read: a spend that advances the anchor
+    // while the read is in flight is not a rollback.
+    const floor = this.highWaterEpoch;
     const { initialized, epoch: anchorEpoch } = await this.anchor.read();
+    if (anchorEpoch < floor) {
+      this.logger.error(
+        `wallet.json's guardrail epoch ${anchorEpoch} is behind epoch ${floor}, already seen by this ` +
+          "process — the file was rolled back on disk; failing closed, window treated as FULL (spec §4.5)."
+      );
+      return { entries: [], failClosed: true, initialized };
+    }
+    this.highWaterEpoch = Math.max(this.highWaterEpoch, anchorEpoch);
     let raw: string | null;
     try {
       raw = await readFile(this.statePath, "utf8");
@@ -353,10 +373,10 @@ export class Guardrails {
     // Anti-replay (§4.5): the state's epoch MUST equal the seed-bound anchor
     // epoch. An old state ciphertext replayed onto disk authenticates (same key,
     // fixed AAD) but carries a STALE epoch < anchorEpoch → reject → fail-closed.
-    // The anchor epoch is monotonic and cannot be rolled back without the
-    // passphrase (it is covered by the seed's GCM tag), so this closes the
-    // rollback hole. A fresh wallet (initialized=false, anchorEpoch=0) that
-    // somehow has a state file is treated as empty rather than bricked.
+    // The anchor epoch cannot be edited without the passphrase (it is covered
+    // by the seed's GCM tag), so a replayed state alone never matches it. A
+    // fresh wallet (initialized=false, anchorEpoch=0) that somehow has a state
+    // file is treated as empty rather than bricked.
     if (parsed.epoch !== anchorEpoch) {
       this.logger.error(
         `guardrails-state.json epoch ${parsed.epoch} does not match the seed-bound anchor ` +

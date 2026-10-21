@@ -248,8 +248,8 @@ export class SeedStore {
    * `key` is the SEED root AES-256-GCM key (deriveKey(passphrase, salt)) — the
    * same key that encrypted the seed — passed in so the caller's memoized key is
    * reused (no extra Argon2 per spend). Because the epoch lives inside the seed's
-   * authenticated envelope, it cannot be rolled back without the passphrase, so a
-   * replayed older guardrails-state.json is rejected by the epoch mismatch. Also
+   * authenticated envelope, it cannot be edited without the passphrase, so an
+   * older guardrails-state.json replayed on its own fails the epoch match. Also
    * upgrades a legacy v1 record to v2 in place.
    *
    * The wallet file is small and this runs only ~a few times/day (one per signed
