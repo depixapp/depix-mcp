@@ -822,8 +822,8 @@ export class DepixWallet {
     this.valuator = new BrlValuator(parts.quotes ?? new QuotesClient({ apiBase: resolveQuotesApiBase() }));
     // Seed-bound anchor backed by wallet.json's authenticated envelope (§4.5).
     // The marker + monotonic epoch are covered by the seed's GCM AAD, so an
-    // injected agent cannot strip the marker (it bricks seed decryption) nor roll
-    // the epoch back (no passphrase); advance() re-encrypts the seed under the
+    // injected agent cannot strip the marker (it bricks seed decryption) nor edit
+    // the epoch (no passphrase); advance() re-encrypts the seed under the
     // bumped anchor and durably rewrites wallet.json.
     const anchor: GuardrailAnchorStore = {
       read: () => this.seedStore.readGuardrailAnchor(),

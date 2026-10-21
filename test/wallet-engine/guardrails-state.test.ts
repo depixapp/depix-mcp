@@ -3,7 +3,8 @@
 // wallet.json's authenticated envelope. Missing/corrupt state WITH the marker
 // present → fail-closed (window treated as FULL). Without the marker (fresh
 // wallet) → empty. A deleted/forged state cannot zero the 24h accumulator; a
-// stripped marker bricks the seed; a replayed old state is rejected by the epoch.
+// stripped marker bricks the seed; a replayed old state is rejected by the epoch;
+// an older wallet.json put back WITH its state is refused for the live process.
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -250,5 +251,159 @@ describe("REAL disk path — the InMemory double cannot mask this (§4.5)", () =
     await expect(g.enforce({ kind: "send", brlCents: 1 })).rejects.toSatisfy((e: unknown) =>
       isDepixSdkError(e, "GUARDRAIL_DAILY_LIMIT")
     );
+  });
+});
+
+describe("REAL disk path — wallet.json AND the state put back together", () => {
+  // Each file is an authentic copy the process wrote itself, so the epochs match
+  // again and only the highest epoch the live process has seen tells them apart.
+  interface DiskSnapshot {
+    wallet: string;
+    state: string | null;
+  }
+
+  const dailyLimit = (e: unknown) => isDepixSdkError(e, "GUARDRAIL_DAILY_LIMIT");
+  let fx: RealAnchorFixture;
+
+  beforeEach(async () => {
+    fx = await makeRealAnchor(dataDir);
+  });
+
+  async function snapshotFiles(): Promise<DiskSnapshot> {
+    return {
+      wallet: await readFile(walletPath(), "utf8"),
+      state: (await fileExists(statePath())) ? await readFile(statePath(), "utf8") : null
+    };
+  }
+
+  async function restoreFiles(snap: DiskSnapshot): Promise<void> {
+    await writeFile(walletPath(), snap.wallet, "utf8");
+    if (snap.state === null) await rm(statePath(), { force: true });
+    else await writeFile(statePath(), snap.state, "utf8");
+  }
+
+  async function spend(g: Guardrails, brlCents: number): Promise<void> {
+    await g.enforce({ kind: "send", brlCents });
+    await g.recordSpend(brlCents, "send");
+  }
+
+  function gate(): { open: () => void; opened: Promise<void> } {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    return { open, opened };
+  }
+
+  it("spend to the cap, put both files back → the next spend in this process is refused", async () => {
+    const g = makeRealG(fx);
+    await spend(g, 10_000);
+    const snap = await snapshotFiles(); // R$100 used, epoch 1
+    for (let i = 0; i < 4; i++) await spend(g, 10_000);
+    await expect(g.enforce({ kind: "send", brlCents: 1 })).rejects.toSatisfy(dailyLimit);
+
+    await restoreFiles(snap);
+
+    await expect(g.enforce({ kind: "send", brlCents: 10_000 })).rejects.toSatisfy(dailyLimit);
+    await expect(g.recordSpend(10_000, "send")).rejects.toSatisfy(dailyLimit);
+    expect((await g.usage()).remainingCents).toBe(0);
+    expect(await snapshotFiles()).toEqual(snap); // the refusals wrote nothing over the restored pair
+  });
+
+  it("putting back the never-spent wallet.json and dropping the state is refused too", async () => {
+    const g = makeRealG(fx);
+    const fresh = await snapshotFiles(); // no marker, epoch 0, no state file
+    for (let i = 0; i < 5; i++) await spend(g, 10_000);
+
+    await restoreFiles(fresh);
+
+    await expect(g.enforce({ kind: "send", brlCents: 10_000 })).rejects.toSatisfy(dailyLimit);
+  });
+
+  it("putting the files back after a single spend is refused (the epoch this process wrote counts)", async () => {
+    const g = makeRealG(fx);
+    await spend(g, 10_000);
+    const snap = await snapshotFiles(); // epoch 1
+    // The last epoch this process READ before the advance is 1, the snapshot's.
+    await spend(g, 10_000);
+
+    await restoreFiles(snap);
+
+    await expect(g.enforce({ kind: "send", brlCents: 10_000 })).rejects.toSatisfy(dailyLimit);
+  });
+
+  it("the mark lives in memory: a new instance over the restored files starts from them", async () => {
+    const g = makeRealG(fx);
+    await spend(g, 10_000);
+    const snap = await snapshotFiles();
+    for (let i = 0; i < 4; i++) await spend(g, 10_000);
+    await restoreFiles(snap);
+    await expect(g.enforce({ kind: "send", brlCents: 10_000 })).rejects.toSatisfy(dailyLimit);
+
+    // A restart does not carry the mark, so it accepts the restored pair as authentic.
+    const restarted = makeRealG(fx);
+    expect((await restarted.usage()).usedCents).toBe(10_000);
+    await expect(spend(restarted, 10_000)).resolves.toBeUndefined();
+  });
+
+  it("ordinary spending across many records never trips it (the epoch only grows)", async () => {
+    const g = makeRealG(fx);
+    for (let i = 1; i <= 25; i++) {
+      await spend(g, 100);
+      expect(await fx.anchor.read()).toEqual({ initialized: true, epoch: i });
+      expect((await g.usage()).usedCents).toBe(i * 100);
+    }
+  });
+
+  it("a status read overlapping a spend is not taken for a rollback", async () => {
+    // usage() runs outside the wallet's op mutex, so its anchor read can return
+    // the epoch from just before a concurrent spend advanced it.
+    const readerHeld = gate();
+    const readerReleased = gate();
+    const writerHeld = gate();
+    const writerReleased = gate();
+    let holdNextRead = false;
+    let holdWriter = false;
+    let holdNextKey = false;
+    const g = new Guardrails({
+      dataDir,
+      config: resolveGuardrailConfig(undefined, {}),
+      anchor: {
+        read: async () => {
+          const anchor = await fx.anchor.read();
+          if (holdNextRead) {
+            holdNextRead = false;
+            readerHeld.open();
+            await readerReleased.opened;
+          }
+          return anchor;
+        },
+        advance: async () => {
+          const epoch = await fx.anchor.advance();
+          holdNextKey = holdWriter; // the next key fetch encrypts the new state
+          return epoch;
+        }
+      },
+      stateKey: async () => {
+        if (holdNextKey) {
+          holdNextKey = false;
+          writerHeld.open();
+          await writerReleased.opened;
+        }
+        return fx.stateKey();
+      }
+    });
+    await spend(g, 10_000); // epoch 1
+
+    holdNextRead = true;
+    const status = g.usage(); // reads epoch 1, then waits
+    await readerHeld.opened;
+    holdWriter = true;
+    const write = g.recordSpend(10_000, "send"); // anchor at epoch 2, state not yet written
+    await writerHeld.opened;
+    readerReleased.open();
+    expect((await status).usedCents).toBe(10_000); // the consistent epoch-1 pair it read
+
+    writerReleased.open();
+    await write;
+    expect((await g.usage()).usedCents).toBe(20_000);
   });
 });
