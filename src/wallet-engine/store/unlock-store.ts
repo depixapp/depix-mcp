@@ -35,6 +35,11 @@ export const UNLOCK_KEYCHAIN_SERVICE = "depix-wallet-mcp";
 /** Home-dir directory for the 0600 file fallback — sibling to the wallet, never inside it. */
 export const UNLOCK_FALLBACK_DIRNAME = ".depix-wallet-unlock";
 
+// A bare name resolves through PATH, and Homebrew puts the user-writable
+// /opt/homebrew/bin ahead of /usr/bin, so a `security` dropped there would see
+// the unlock key at the next boot. /usr/bin is SIP-protected and always has it.
+const MACOS_SECURITY = "/usr/bin/security";
+
 /** Where an unlock key ended up (surfaced to the operator so they know the boot path). */
 export type UnlockBackend = "keychain" | "file" | "unavailable";
 
@@ -159,12 +164,12 @@ export function keychainCommand(
     const svc = UNLOCK_KEYCHAIN_SERVICE;
     if (op === "store") {
       // -U updates in place if the entry already exists (a re-run is not an error).
-      return { command: "security", args: ["add-generic-password", "-U", "-a", account, "-s", svc, "-w", secretB64 ?? ""] };
+      return { command: MACOS_SECURITY, args: ["add-generic-password", "-U", "-a", account, "-s", svc, "-w", secretB64 ?? ""] };
     }
     if (op === "read") {
-      return { command: "security", args: ["find-generic-password", "-a", account, "-s", svc, "-w"] };
+      return { command: MACOS_SECURITY, args: ["find-generic-password", "-a", account, "-s", svc, "-w"] };
     }
-    return { command: "security", args: ["delete-generic-password", "-a", account, "-s", svc] };
+    return { command: MACOS_SECURITY, args: ["delete-generic-password", "-a", account, "-s", svc] };
   }
   if (platform === "linux") {
     if (op === "store") {

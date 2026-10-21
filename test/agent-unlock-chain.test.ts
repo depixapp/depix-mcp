@@ -63,7 +63,7 @@ function keychainHolding(entries: Record<string, string>): FakeUnlock {
       files: noFiles,
       run: (command, args) => {
         reads += 1;
-        if (command !== "security" || args[0] !== "find-generic-password") return noKeychain();
+        if (command !== "/usr/bin/security" || args[0] !== "find-generic-password") return noKeychain();
         const account = args[args.indexOf("-a") + 1] ?? "";
         const service = args[args.indexOf("-s") + 1] ?? "";
         const secret = service === UNLOCK_KEYCHAIN_SERVICE ? entries[account] : undefined;
