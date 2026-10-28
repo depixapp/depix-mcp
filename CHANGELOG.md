@@ -1,5 +1,66 @@
 # Changelog
 
+## 2.8.8 — the wallet stops acting on what it never checked
+
+No new tools: the catalog stays 62. Nine fixes, each closing a path where the
+server spent, signed or settled on a fact it had not verified.
+
+- **A swap PSET is bounded on every asset, and signs only the quoted UTXOs.**
+  The check read two keys of the net balance map, the receive and the send
+  asset, and the wallet holds three, so one asset was free on every pair. The
+  dealer blinds the outputs it pays us, so it could add one of our L-BTC UTXOs
+  as an extra input and keep it. Any asset outside the pair that nets negative
+  now aborts with `SWAP_VALIDATION_FAILED`, and the signer refuses a PSET that
+  spends a wallet UTXO it was not handed for the quote.
+- **Resume reads a withdrawal before it funds it.** A "requested" withdrawal
+  replayed on resume went straight to sign-and-broadcast, so a payout the
+  provider had since expired or cancelled was still funded: the DePix left the
+  wallet and the Pix never came. Resume now reads `GET /api/withdrawals/:id`
+  under the same key and drops a terminal one without signing anything.
+- **Putting old wallet files back no longer resets the daily cap.** Copying
+  `wallet.json` and `guardrails-state.json` back after spending restored an
+  authentic, older window, and the rolling-24h cap was gone. While the server
+  runs, Guardrails keeps the highest anchor epoch it has read or written, and
+  an older one fails closed with `GUARDRAIL_DAILY_LIMIT`. The mark lives in
+  memory only, so restoring a backup and restarting still works.
+- **A convert that exits by peg-out checks the minimum before leg 1.** A
+  DEPIX→BTC route read SideSwap's peg-out minimum only at the last leg, after
+  leg 1 had swapped for real, and a peg-out deposit under the minimum is lost
+  on-chain. When it can estimate the route and read the minimum,
+  `convertIntent` now refuses it with `INVALID_AMOUNT` before anything signs.
+  A leg refused for the minimum parks the plan as `needs_review` instead of
+  re-running on every `recover()` and `open()`.
+- **`wallet_get_address` refuses an index no scan can reach.** An index far
+  past the frontier derived a real address that the gap-limit walk never
+  rediscovers, so a payment to it never showed in balances. An index beyond
+  the deepest frontier plus the scan gap now fails with `INVALID_ARGUMENT`.
+- **A stale data-dir lock has one winner.** Two hosts on the same dataDir
+  (Claude Desktop and Cursor) could both take over a dead lock and both resume
+  the same pending conversion. The takeover now captures the stale file with
+  `rename(2)`, which only one process can win.
+- **macOS runs the keychain helper as `/usr/bin/security`.** A bare `security`
+  resolved through PATH, and on Apple Silicon `/opt/homebrew/bin` comes first
+  and is writable without root, so a planted binary could keep a copy of the
+  wallet passphrase. Linux still resolves `secret-tool` by name.
+- **The account tools honour the API-origin allowlist.** `AgentApiClient`
+  followed any `DEPIX_API_BASE`, and it is the client that carries the
+  operator's `op_` code and the DePix rail's blinding key. It now refuses an
+  off-allowlist origin before it opens the identity, so nothing is signed or
+  written, and log lines mask the `op_` code too.
+- **`login` settles only on a reply that carries its own state.** Any open
+  page or local process could spend the one-shot callback on 127.0.0.1:47617
+  and make sign-in fail with no clue why. A hit without this login's `state`
+  no longer spends it.
+
+Dependencies: `@noble/curves` and `@noble/hashes` 2.4.0, `@scure/base` 2.4.0
+and `@scure/btc-signer` 2.4.1, so every 2.x copy of the signing crypto is
+single; `qs` 6.16.0 (closes two advisories on a path this server does not
+run) and `viem` 2.56.1.
+
+Hosted only: mcp.depixapp.com removes `emSign ECC Root CA - G3` from Node's
+default trust store at startup (eMudhra CA compromise) until Vercel runs a
+patched Node. The npm package does not run that code.
+
 ## 2.8.7 — the agent mints and revokes its own keys
 
 An agent that registered itself got a starter key with `wallet_read
