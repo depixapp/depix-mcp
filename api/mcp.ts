@@ -4,6 +4,8 @@
 // invocation until maxDuration while never delivering anything).
 // Node.js runtime (not Edge) — the SDK and fetch fan-out run on Node (spec §2.5).
 
+// First on purpose: drops a compromised CA root before any TLS connection opens.
+import "../src/tls-roots.js";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { handleMcpHttp } from "../src/http.js";
 

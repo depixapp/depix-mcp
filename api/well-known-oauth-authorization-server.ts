@@ -5,6 +5,8 @@
 //
 // 404 when AUTHKIT_DOMAIN is unset (OAuth surface feature-flagged off).
 
+// First on purpose: drops a compromised CA root before any TLS connection opens.
+import "../src/tls-roots.js";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { resolveAuthkitDomain } from "../src/config.js";
 
