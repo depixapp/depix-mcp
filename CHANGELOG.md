@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.8.9 — hosted HTTP limits, SDK 1.32.2, and local emSign root distrust
+
+Security hardening for both the hosted MCP gateway and the local stdio wallet.
+No new tools: the catalog stays 62.
+
+- **Hosted HTTP batch and payload bounds (CVE-2026-111768 defense-in-depth).**
+  `handleMcpHttp` now rejects JSON-RPC batch arrays outside `1..10` items and
+  caps request payloads at `256 KiB` before auth or SDK parsing (keeping up to
+  `4 MiB + 64 KiB` only for single `attach_support_ticket_file` calls), passes
+  `maxRequestBodySize` into `StreamableHTTPServerTransport`, and tightens the
+  legacy API-key bypass regex to `sk_(live|test)_...`.
+- **Upgraded `@modelcontextprotocol/sdk` from `1.29.0` to `1.32.2`.** Pulls in
+  the upstream fixes for CVE-2026-111768, CVE-2026-111767, CVE-2026-111769,
+  CVE-2026-104850, CVE-2026-111771, and transitive `@hono/node-server`
+  CVE-2026-118663.
+- **Local CLI/wallet also distrusts the compromised `emSign ECC Root CA - G3`.**
+  `src/stdio.ts` now imports `./tls-roots.js` first, matching the hosted Vercel
+  functions so older Node 22/24 runtimes drop the root before any outbound TLS
+  call.
+- **Bounded `create_key.scopes` array.** Added `.max(10)` to the `scopes`
+  input schema in `src/agent-tools.ts`.
+
 ## 2.8.8 — the wallet stops acting on what it never checked
 
 No new tools: the catalog stays 62. Nine fixes, each closing a path where the
