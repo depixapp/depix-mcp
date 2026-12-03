@@ -892,6 +892,7 @@ export function registerAgentTools(server: McpServer, deps: AgentToolDeps): { to
         scopes: z
           .array(z.enum(["merchant_read", "merchant_write", "wallet_read", "wallet_write"]))
           .min(1)
+          .max(10)
           .optional()
           .describe("Scope set. Omitted = wallet_read + wallet_write. merchant_* requires a verified domain."),
         label: z.string().max(100).optional().describe("Human-readable label, for the operator's own key list."),
