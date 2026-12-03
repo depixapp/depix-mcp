@@ -21,6 +21,8 @@
 //
 // STDOUT is the JSON-RPC channel; every human byte goes to STDERR, redacted.
 
+// First on purpose: drops a compromised CA root before any outbound TLS opens.
+import "./tls-roots.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { runCli } from "./cli.js";
 import { isAllowedApiOrigin, resolveApiBase, resolveMaxWaitSeconds, resolveServerVersion } from "./config.js";

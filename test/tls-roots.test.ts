@@ -36,4 +36,10 @@ describe("tls-roots", () => {
     expect(fingerprintsOf(tls.getCACertificates("default"))).not.toContain(EMSIGN_FINGERPRINT);
     expect(distrustCompromisedRoots()).toBe("already-distrusted");
   });
+
+  it("is imported FIRST by the local stdio entrypoint so the local wallet drops the root too", () => {
+    const stdioSrc = readFileSync(new URL("../src/stdio.ts", import.meta.url), "utf8");
+    const firstImport = stdioSrc.match(/^import\s+.*$/m)?.[0];
+    expect(firstImport).toBe('import "./tls-roots.js";');
+  });
 });

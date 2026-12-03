@@ -7,10 +7,11 @@
 // 24.22.1 / 26.12.1 dropped the root, but Vercel picks the runtime patch level
 // and its functions still ran 24.21.0 on 2026-10-28.
 //
-// Imported FIRST (side effect only) by the hosted functions that open outbound
-// TLS: api/mcp.ts and api/well-known-oauth-authorization-server.ts. ESM
-// evaluates it before the rest of their graph, so the root is gone before any
-// fetch runs. The other api/* functions make no outbound calls.
+// Imported FIRST (side effect only) by every entrypoint that opens outbound
+// TLS: api/mcp.ts, api/well-known-oauth-authorization-server.ts, and the local
+// CLI/wallet entrypoint src/stdio.ts. ESM evaluates it before the rest of
+// their graph, so the root is gone before any fetch runs. The other api/*
+// functions make no outbound calls.
 //
 // Delete this file and those imports once the logs show
 // tls_roots_already_distrusted — Vercel has then shipped the fix.
