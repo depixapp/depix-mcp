@@ -393,7 +393,7 @@ export function createServer(opts: CreateServerOptions): McpServer {
       title: "Get onboarding status",
       description:
         "Narrate what the account still needs to go live: an ordered ladder of steps (create the wallet, verify " +
-        "WhatsApp, deposit+convert+withdraw to verify, create the store), each with a plain PT+EN title and " +
+        "WhatsApp when enforced, deposit+convert+withdraw to verify, create the store), each with a plain PT+EN title and " +
         "instruction to relay to the human, an absolute app deep link, and the current numbers. Composes the " +
         "verification progress with a store probe, and — when every step is complete — triggers verification itself " +
         "so the account never sits 'all green but not verified'. Read-first; the only write is that self-heal trigger. " +
