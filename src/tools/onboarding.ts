@@ -197,7 +197,9 @@ export async function getOnboardingStatus(client: ApiClient) {
   // Step-zero: the wallet is non-custodial — the server never sees it, so its
   // state is always "unknown" until the account is verified (proof it was used).
   if (!verified) steps.push(buildStep("wallet", "unknown"));
-  if (!isAgent && !verified) steps.push(buildStep("whatsapp", whatsappState(v)));
+  if (!isAgent && !verified && v.whatsapp_enforcement !== false) {
+    steps.push(buildStep("whatsapp", whatsappState(v)));
+  }
   for (const bs of backendSteps) {
     steps.push(buildStep(str(bs.id), mapState(bs.state), stepNumbers(bs)));
   }
