@@ -38,6 +38,46 @@ describe("get_onboarding_status (§4.3)", () => {
     }
   });
 
+  it("omits the whatsapp step when backend reports whatsapp_enforcement=false", async () => {
+    const out = await getOnboardingStatus(
+      client([
+        {
+          status: 200,
+          json: {
+            verified: false,
+            enabled: true,
+            whatsapp_verified: 0,
+            whatsapp_enforcement: false,
+            method: "round_trip",
+            steps: [step("deposit", "pending", { target_cents: 9500, remaining_cents: 9500 })],
+          },
+        },
+        { status: 404, json: { error: { code: "not_found" } } },
+      ]),
+    );
+    expect(out.steps.map((s) => s.id)).toEqual(["wallet", "deposit", "merchant"]);
+  });
+
+  it("includes the whatsapp step when backend reports whatsapp_enforcement=true", async () => {
+    const out = await getOnboardingStatus(
+      client([
+        {
+          status: 200,
+          json: {
+            verified: false,
+            enabled: true,
+            whatsapp_verified: 0,
+            whatsapp_enforcement: true,
+            method: "round_trip",
+            steps: [step("deposit", "pending", { target_cents: 9500, remaining_cents: 9500 })],
+          },
+        },
+        { status: 404, json: { error: { code: "not_found" } } },
+      ]),
+    );
+    expect(out.steps.map((s) => s.id)).toEqual(["wallet", "whatsapp", "deposit", "merchant"]);
+  });
+
   it("unverified/no store: prepends the wallet step, includes WhatsApp, ends with merchant", async () => {
     const out = await getOnboardingStatus(
       client([
