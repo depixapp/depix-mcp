@@ -52,7 +52,7 @@
     "prepare": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
     "@scure/base": "2.4.0",
@@ -69,12 +69,23 @@
     "boltz-swaps": {
       "boltz-core": "5.0.0"
     },
-    "ws": "8.23.1"
+    "@mapbox/node-pre-gyp": {
+      "tar": "8.1.9"
+    },
+    "@vercel/node": {
+      "@vercel/nft": "$@vercel/nft",
+      "path-to-regexp": "6.3.0",
+      "undici": "6.29.2"
+    },
+    "@vercel/static-config": {
+      "ajv": "8.20.0"
+    },
+    "ws": "8.23.3"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@types/node": "26.4.0",
-    "@vercel/nft": "^1.11.18",
+    "@vercel/nft": "^1.11.23",
     "@vercel/node": "^7.0.0",
     "eslint": "^10.16.0",
     "globals": "^17.11.0",
