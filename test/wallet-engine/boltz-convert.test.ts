@@ -89,6 +89,7 @@ async function restore(opts: {
     passphrase: PASSPHRASE,
     mnemonic: KNOWN_MNEMONIC,
     quotes: opts.quotes ?? QUOTES,
+    sync: { providers: [] },
     ...(opts.guardrails ? { guardrails: opts.guardrails } : {}),
     ...(opts.boltz ? { boltz: opts.boltz } : {})
   });

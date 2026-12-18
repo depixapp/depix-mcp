@@ -1,5 +1,5 @@
 {
-  "_note": "Pinned facts from the DePix OpenAPI 0.20.5 contract (the 'Pagar com DePix' train: payment_method rail, the depix payment object, rail-conditional expires_in / payer_tax_number). Refresh from api/_lib/openapi.js on the backend when the contract bumps. The contract test (test/contract.test.ts) fails CI if src/schemas.ts or src/requestMap.ts drift from this. Numeric bounds (fieldBounds) are pinned per endpoint so a cap raised on the backend fails this test instead of silently rejecting valid charges client-side. MIXED, second refresh: `delay_until`/`vault_hours` on CheckoutDetail and CheckoutListItem were re-derived from the live 0.39.0 document (hold_fields_derived_from) — the list has carried them since 0.31.0 and this fixture's silence is how the drop went unnoticed.",
+  "_note": "Pinned facts from the DePix OpenAPI 0.20.5 contract (the 'Pagar com DePix' train: payment_method rail, the depix payment object, rail-conditional expires_in / payer_tax_number). Refresh from api/_lib/openapi.js on the backend when the contract bumps. The contract test (test/contract.test.ts) fails CI if src/schemas.ts or src/requestMap.ts drift from this. Numeric bounds (fieldBounds) are pinned per endpoint so a cap raised on the backend fails this test instead of silently rejecting valid charges client-side. MIXED refreshes: status enums/terminal sets re-derived from 0.37.0; `delay_until`/`vault_hours` from 0.39.0; `CheckoutListItem` (`payer_name`, `blockchain_tx_id`), `VaultStatusResponse`, `Ticket`, and `TicketGetResponse` additive fields from 0.54.0.",
   "info_version": "0.20.5",
   "scopes": [
     "merchant_read",
@@ -239,6 +239,8 @@
       "depix_discount_pct",
       "depix_due_cents",
       "rejection_reasons",
+      "payer_name",
+      "blockchain_tx_id",
       "delay_until",
       "vault_hours"
     ],
@@ -279,6 +281,35 @@
       "discount_pct",
       "original_amount_cents",
       "detected"
+    ],
+    "VaultStatusResponse": [
+      "vault_active",
+      "policy_version",
+      "level",
+      "cap",
+      "vault_window_hours",
+      "instant",
+      "progress",
+      "merchant_tools",
+      "kyc"
+    ],
+    "Ticket": [
+      "id",
+      "opener_type",
+      "status",
+      "subject",
+      "category",
+      "created_at",
+      "last_activity_at",
+      "closed_reason",
+      "closed_at",
+      "rating",
+      "rated_at"
+    ],
+    "TicketGetResponse": [
+      "ticket",
+      "messages",
+      "support_typing"
     ]
   },
   "depixPaymentRequired": [
@@ -292,5 +323,6 @@
     "detected"
   ],
   "status_facts_derived_from": "0.37.0",
-  "hold_fields_derived_from": "0.39.0"
+  "hold_fields_derived_from": "0.39.0",
+  "additive_fields_derived_from": "0.54.0"
 }

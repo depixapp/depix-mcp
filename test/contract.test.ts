@@ -322,6 +322,16 @@ describe("contract: output shapes stay within the response schema", () => {
   it("get_withdrawal_status ⊆ WithdrawalStatusResponse (+derived)", () => {
     assertOutputSubset(schemas.getWithdrawalStatusOutput, "WithdrawalStatusResponse");
   });
+  it("get_vault_status ⊆ VaultStatusResponse (0.54.0)", () => {
+    assertOutputSubset(schemas.getVaultStatusOutput, "VaultStatusResponse");
+  });
+  it("get_support_ticket ⊆ TicketGetResponse (0.54.0)", () => {
+    assertOutputSubset(schemas.getSupportTicketOutput, "TicketGetResponse");
+  });
+  it("ticket object ⊆ Ticket (0.54.0)", () => {
+    const ticketShape = schemas.openSupportTicketOutput.ticket.shape;
+    assertOutputSubset(ticketShape, "Ticket");
+  });
 
   // EXACT, not a subset, unlike the reads above: a list item the MCP silently
   // truncates is invisible: `list_checkouts` dropped `payment_method` for a

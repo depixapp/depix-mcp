@@ -267,6 +267,16 @@ export class SideSwapPeg {
     this.clientFactory = deps.clientFactory ?? createSideSwapClient;
   }
 
+  private openClient(): SideSwapClient {
+    return this.clientFactory({
+      onLoginFailed: (err) => {
+        this.hooks.logger.warn("sideswap partner login failed — continuing unattributed", {
+          code: err.code
+        });
+      }
+    });
+  }
+
   /**
    * Start a peg-in (BTC → L-BTC): SideSwap returns a BTC deposit address the
    * owner funds externally, and pays L-BTC to OUR backup-gated receive address.
@@ -290,7 +300,7 @@ export class SideSwapPeg {
         );
       }
       const recvAddr = await this.hooks.getReceiveAddress(); // backup-gated (§2.9)
-      const client = this.clientFactory({});
+      const client = this.openClient();
       try {
         await client.connect();
         const peg = await client.pegIn({ recvAddr });
@@ -330,7 +340,7 @@ export class SideSwapPeg {
         destinations: [{ kind: "btcAddress", address: params.recvAddr }]
       });
 
-      const client = this.clientFactory({});
+      const client = this.openClient();
       let pegAddr: string;
       let orderId: string;
       let recvAmount: number | null;
@@ -459,6 +469,7 @@ export class SideSwapPeg {
     amountSats: bigint,
     brlCents: number
   ): Promise<string> {
+    await this.hooks.ensureFreshView?.();
     const wollet = await this.hooks.ensureWollet();
     const network = mainnetNetwork();
     let addr: InstanceType<typeof Address>;

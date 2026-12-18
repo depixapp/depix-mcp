@@ -133,19 +133,29 @@ export function assertLockupNotInflated(expectedAmount: number, invoiceSats: num
  */
 export const MAX_SUBMARINE_TIMEOUT_BLOCKS = 20160;
 
+// Bitcoin/Liquid CLTV block-height ceiling: values >= 500_000_000 are
+// interpreted as UNIX timestamps rather than block heights (BIP 65).
+const CLTV_BLOCK_HEIGHT_LIMIT = 500_000_000;
+
 export function assertTimeoutInBounds(
   timeoutBlockHeight: unknown,
   currentHeight: number | null,
   maxTimeoutBlocks: number = MAX_SUBMARINE_TIMEOUT_BLOCKS
 ): void {
   const timeout = Number(timeoutBlockHeight);
-  if (currentHeight == null || !Number.isFinite(currentHeight) || !Number.isFinite(timeout)) {
-    return; // best-effort — height unknown, skip the bound (frontend parity)
+  if (!Number.isInteger(timeout) || timeout <= 0 || timeout >= CLTV_BLOCK_HEIGHT_LIMIT) {
+    throw new ConversionError(
+      "TIMEOUT_OUT_OF_BOUNDS",
+      `Provider refund timeout height ${String(timeoutBlockHeight)} is not a valid block height (< ${CLTV_BLOCK_HEIGHT_LIMIT}) — cancelled for safety.`
+    );
+  }
+  if (currentHeight == null || !Number.isFinite(currentHeight)) {
+    return; // best-effort — height unknown, skip the relative window bound (frontend parity)
   }
   if (timeout <= currentHeight || timeout > currentHeight + maxTimeoutBlocks) {
     throw new ConversionError(
       "TIMEOUT_OUT_OF_BOUNDS",
-      `Boltz refund timeout height ${timeout} is out of bounds relative to chain height ` +
+      `Provider refund timeout height ${String(timeoutBlockHeight)} is out of bounds relative to chain height ` +
         `${currentHeight} (max +${maxTimeoutBlocks}) — cancelled for safety.`
     );
   }

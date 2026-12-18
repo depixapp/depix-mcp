@@ -54,6 +54,7 @@ jobs:
           # `npm ci` runs `prepare` -> build -> postbuild, which is where the bake
           # happens; the publish step sets it too so both builds agree.
           SIDESHIFT_AFFILIATE_ID: ${{ secrets.SIDESHIFT_AFFILIATE_ID }}
+          SIDESWAP_API_KEY: ${{ secrets.SIDESWAP_API_KEY }}
         run: npm ci # runs `prepare` -> build, so a compile error fails fast here
 
       - name: Verify version consistency (tag == package.json == registry npm entry)
@@ -117,6 +118,7 @@ jobs:
           # here is safe whether or not the secret is ever created. Without the
           # wiring, creating the secret later would have no effect at all.
           SIDESHIFT_AFFILIATE_ID: ${{ secrets.SIDESHIFT_AFFILIATE_ID }}
+          SIDESWAP_API_KEY: ${{ secrets.SIDESWAP_API_KEY }}
         run: |
           V="${{ steps.ver.outputs.version }}"
           if npm view "@depixapp/mcp@$V" version >/dev/null 2>&1; then

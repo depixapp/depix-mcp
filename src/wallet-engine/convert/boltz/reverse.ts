@@ -310,8 +310,21 @@ export interface ReverseDeps {
   }) => Promise<string>;
   /** Override the L-BTC broadcast (tests). */
   broadcast?: (asset: string, txHex: string) => Promise<{ id?: string } | null>;
+  /** Trustless Esplora raw-tx broadcast fallback when provider is offline (6584dfa parity). */
+  broadcastFallback?: (txHex: string) => Promise<{ id?: string } | null>;
   /** Override the lockup-tx fetch (tests). */
   getLockupTx?: (swapId: string) => Promise<{ hex?: string } | null>;
+  /** Trustless Esplora fallback for a single lockup tx hex (used when getLockupTxHexes absent). */
+  getLockupTxHex?: (record: ReverseSwapRecord) => Promise<string | null | undefined>;
+  /** Trustless Esplora candidate list for unspent lockups at lockupAddress (7edc86c parity). */
+  getLockupTxHexes?: (
+    record: ReverseSwapRecord
+  ) => Promise<
+    | readonly (string | null | undefined)[]
+    | { hexes: readonly (string | null | undefined)[]; utxoCount?: number | null; unknownUtxoCount?: boolean }
+    | null
+    | undefined
+  >;
   /** Override the Boltz reverse-swap create (tests). */
   createReverseSwap?: (
     from: string,
@@ -443,7 +456,14 @@ export async function resumeReverseSwap(record: ReverseSwapRecord, deps: Reverse
   if (record.invoice) d.onInvoice(record.invoice, record);
   d.onPhase(REVERSE_PHASE.AWAITING_PAYMENT, { swapId: record.swapId, invoice: record.invoice });
   return watchReverseSwap(
-    { swapId: record.swapId, record, claimKeys, preimage, claimAddress: record.claimAddress },
+    {
+      swapId: record.swapId,
+      record,
+      claimKeys,
+      preimage,
+      claimAddress: record.claimAddress,
+      checkOnChainLockup: true
+    },
     d
   );
 }
@@ -457,10 +477,11 @@ function watchReverseSwap(
     claimKeys: ClaimKeys;
     preimage: Uint8Array;
     claimAddress: string;
+    checkOnChainLockup?: boolean;
   },
   d: Required<Pick<ReverseDeps, "onPhase" | "onInvoice" | "persist">> & ReverseDeps
 ): Promise<ReverseOutcome> {
-  const { swapId, record, claimKeys, preimage, claimAddress } = args;
+  const { swapId, record, claimKeys, preimage, claimAddress, checkOnChainLockup = false } = args;
   const provider = d.provider ?? getProviderById(undefined);
   return new Promise<ReverseOutcome>((resolve, reject) => {
     let settled = false;
@@ -478,51 +499,137 @@ function watchReverseSwap(
       resolve({ swapId, phase, record, ...extra });
     };
 
-    const doClaim = async (): Promise<void> => {
+    const fetchEsploraCandidates = async (): Promise<string[]> => {
+      if (typeof d.getLockupTxHexes === "function") {
+        const res = await d.getLockupTxHexes(record);
+        if (Array.isArray(res)) {
+          return res.filter((h): h is string => typeof h === "string" && h.length > 0);
+        }
+        if (res && typeof res === "object" && "hexes" in res && Array.isArray(res.hexes)) {
+          return res.hexes.filter((h): h is string => typeof h === "string" && h.length > 0);
+        }
+      }
+      if (typeof d.getLockupTxHex === "function") {
+        const hexStr = await d.getLockupTxHex(record);
+        if (typeof hexStr === "string" && hexStr.length > 0) return [hexStr];
+      }
+      return [];
+    };
+
+    const doClaim = async (
+      overrideLockupTxHexes: readonly string[] | null = null,
+      fromProactiveCheck = false
+    ): Promise<void> => {
       if (claiming || settled) return;
       claiming = true;
       try {
         d.onPhase(REVERSE_PHASE.CLAIMING, { swapId });
-        const getLockupTx =
-          d.getLockupTx ??
-          (async (id: string) => {
-            const { getReverseTransaction } = (await import("boltz-swaps/client")) as unknown as {
-              getReverseTransaction: (id: string) => Promise<{ hex?: string } | null>;
-            };
-            return getReverseTransaction(id);
-          });
-        const broadcast =
-          d.broadcast ??
-          (async (asset: string, txHex: string) => {
+        const candidateHexes: string[] = [];
+        const seen = new Set<string>();
+        const pushHex = (h: unknown): void => {
+          if (typeof h === "string" && h.length > 0 && !seen.has(h)) {
+            seen.add(h);
+            candidateHexes.push(h);
+          }
+        };
+
+        if (Array.isArray(overrideLockupTxHexes)) {
+          for (const h of overrideLockupTxHexes) pushHex(h);
+        }
+
+        if (candidateHexes.length === 0) {
+          try {
+            const getLockupTx =
+              d.getLockupTx ??
+              (async (id: string) => {
+                const { getReverseTransaction } = (await import("boltz-swaps/client")) as unknown as {
+                  getReverseTransaction: (id: string) => Promise<{ hex?: string } | null>;
+                };
+                return getReverseTransaction(id);
+              });
+            const lockup = await withProvider(provider, () => getLockupTx(swapId));
+            pushHex(lockup?.hex);
+          } catch {
+            // provider may be offline — fall back to Esplora
+          }
+          // Always merge Esplora candidates when available (deduplicated) so a
+          // hostile online backend returning a dust decoy or bogus hex cannot
+          // DoS claiming the real on-chain lockup (7edc86c/7369b40 defense).
+          try {
+            for (const h of await fetchEsploraCandidates()) pushHex(h);
+          } catch {
+            // keep any provider hex collected above
+          }
+        }
+
+        if (candidateHexes.length === 0) {
+          throw new ConversionError("SWAP_VALIDATION_FAILED", "reverse claim: lockup transaction unavailable");
+        }
+
+        const claimFn = d.claim ?? buildReverseClaimTx;
+        // Try each candidate lockup tx in order: buildReverseClaimTx rejects
+        // dust decoys (inputSum < promisedSats) and non-matching outputs before
+        // revealing the preimage, so a dust UTXO at index 0 cannot DoS a real
+        // lockup at index 1.
+        let claimTxHex: string | null = null;
+        let lastClaimErr: unknown = null;
+        for (const lockupTxHex of candidateHexes) {
+          try {
+            claimTxHex = await withProvider(provider, () =>
+              claimFn({
+                swap: record,
+                lockupTxHex,
+                claimKeys,
+                preimage,
+                claimAddress,
+                provider
+              })
+            );
+            break;
+          } catch (err) {
+            lastClaimErr = err;
+          }
+        }
+        if (!claimTxHex) {
+          throw lastClaimErr ?? new ConversionError("SWAP_VALIDATION_FAILED", "reverse claim: no valid lockup candidate");
+        }
+
+        let usedFallbackBroadcast = false;
+        let res: { id?: string } | null;
+        if (typeof d.broadcast === "function") {
+          res = await withProvider(provider, () => d.broadcast!("L-BTC", claimTxHex!));
+        } else {
+          try {
             const { broadcastApiTransaction } = (await import("boltz-swaps/client")) as unknown as {
               broadcastApiTransaction: (a: string, h: string) => Promise<{ id?: string }>;
             };
-            return broadcastApiTransaction(asset, txHex);
-          });
-        // The status socket fires this from ITS OWN async context, so the
-        // provider has to be re-declared here — the one the swap was created on,
-        // which is the only backend holding its lockup and its co-signing key.
-        const res = await withProvider(provider, async () => {
-          const lockup = await getLockupTx(swapId);
-          const lockupTxHex = lockup?.hex;
-          if (!lockupTxHex) {
-            throw new ConversionError("SWAP_VALIDATION_FAILED", "reverse claim: lockup transaction unavailable");
+            res = await withProvider(provider, () => broadcastApiTransaction("L-BTC", claimTxHex!));
+          } catch (providerErr) {
+            if (typeof d.broadcastFallback === "function") {
+              res = await d.broadcastFallback(claimTxHex);
+              usedFallbackBroadcast = true;
+            } else {
+              throw providerErr;
+            }
           }
-          const claimFn = d.claim ?? buildReverseClaimTx;
-          const claimTxHex = await claimFn({
-            swap: record,
-            lockupTxHex,
-            claimKeys,
-            preimage,
-            claimAddress,
-            provider
-          });
-          return broadcast("L-BTC", claimTxHex);
-        });
+        }
+
         record.claimTxId = res?.id ?? null;
         d.persist(record);
+        // When the swap backend failed to broadcast and our Esplora fallback
+        // landed the trustless claim tx directly on Liquid, the backend WS may
+        // never push `invoice.settled` — finish once the claim txid is in hand.
+        if (usedFallbackBroadcast && record.claimTxId) {
+          finish(REVERSE_PHASE.COMPLETED);
+        }
       } catch (e) {
         claiming = false;
+        if (fromProactiveCheck) {
+          // A failed proactive on-chain check on resume (e.g. dust UTXO <
+          // onchainAmount sitting at lockupAddress) must NOT tear down the
+          // live WS watch or reject the resume promise.
+          return;
+        }
         // Tear down the socket before rejecting so a transient claim error does
         // not leak a zombie socket that keeps firing doClaim on every status.
         settled = true;
@@ -553,6 +660,25 @@ function watchReverseSwap(
       });
     } catch (e) {
       reject(e);
+      return;
+    }
+
+    // On resume, also check Esplora for an already-funded, unspent lockup: if
+    // the provider locked L-BTC on-chain and then went offline, the WS will
+    // never push "locked", yet our claim key + preimage can still sweep it
+    // trustlessly via the script-path claim + Esplora broadcast (6584dfa parity).
+    if (
+      checkOnChainLockup &&
+      (typeof d.getLockupTxHexes === "function" || typeof d.getLockupTxHex === "function")
+    ) {
+      void Promise.resolve()
+        .then(() => fetchEsploraCandidates())
+        .then((onChainHexes) => {
+          if (onChainHexes.length > 0 && !settled && !claiming) void doClaim(onChainHexes, true);
+        })
+        .catch(() => {
+          // best-effort — WS remains active
+        });
     }
   });
 }

@@ -235,11 +235,20 @@ export function nextActionFor(code: string, ctx: NextActionContext = {}): NextAc
         },
       };
 
-    // ── blocked / suspended (support) ──
+    // ── blocked / suspended / deleted (support) ──
     case "registration_blocked":
     case "account_blocked":
     case "account_suspended":
       return { kind: "human_step", url: SUPPORT_URL, relay: SUPPORT_RELAY };
+    case "account_deleted":
+      return {
+        kind: "human_step",
+        url: SUPPORT_URL,
+        relay: {
+          pt: `Esta conta foi excluída. Fale com o suporte em ${SUPPORT_URL} se precisar de ajuda — eu não consigo reativá-la daqui.`,
+          en: `This account has been deleted. Contact support at ${SUPPORT_URL} if you need help — I cannot reactivate it from here.`,
+        },
+      };
 
     // ── kill switch / rate limit (§5.1) ──
     case "agents_disabled":

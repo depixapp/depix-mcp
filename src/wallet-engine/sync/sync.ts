@@ -31,7 +31,13 @@
 
 import { Worker } from "node:worker_threads";
 import type { Pset, Transaction as LwkTransaction, Update as LwkUpdate, Wollet } from "lwk_node";
-import { EsploraClient, Transaction, Update, mainnetNetwork } from "../engine/lwk.js";
+import {
+  Transaction,
+  Update,
+  createLwkEsploraClient,
+  lwk,
+  mainnetNetwork
+} from "../engine/lwk.js";
 import { WalletError } from "../errors.js";
 import { defaultLogger, type Logger } from "../logger.js";
 import type { UpdateStore } from "../store/update-store.js";
@@ -68,6 +74,115 @@ export const DEFAULT_ESPLORA_PROVIDERS: readonly EsploraProvider[] = Object.free
 
 const COLD_START_TIMEOUT_MS = 600_000;
 const WARM_SYNC_TIMEOUT_MS = 60_000;
+const ESPLORA_REST_TIMEOUT_MS = 15_000;
+const MAX_ESPLORA_TX_HEX_BYTES = 2 * 1024 * 1024;
+const MAX_ESPLORA_UTXO_BYTES = 512 * 1024;
+const MAX_ESPLORA_SMALL_BYTES = 64 * 1024;
+
+/**
+ * Why a broadcast failed, as far as the node's answer tells (frontend ae73452
+ * parity). LWK ignores the HTTP status of a broadcast and parses the body as a
+ * txid, so the node's reject reason only survives inside the error text.
+ */
+export const BROADCAST_FAILURE_KINDS = Object.freeze({
+  ALREADY_IN_CHAIN: "already_in_chain",
+  INPUTS_SPENT: "inputs_spent",
+  FEE_TOO_LOW: "fee_too_low",
+  REJECTED: "rejected",
+  NETWORK: "network"
+} as const);
+
+export type BroadcastFailureKind = (typeof BROADCAST_FAILURE_KINDS)[keyof typeof BROADCAST_FAILURE_KINDS];
+
+const KNOWN_BROADCAST_KINDS = new Set<string>(Object.values(BROADCAST_FAILURE_KINDS));
+// Order matters: an RBF loss ("insufficient fee, rejecting replacement") is a
+// spent-coin conflict, not a fee problem, so INPUTS_SPENT is tested first.
+const ALREADY_KNOWN_RX =
+  /txn-already-in-mempool|txn-already-known|txn-same-nonwitness-data-in-mempool|already in block ?chain|outputs already in utxo set|transaction already/i;
+const INPUTS_SPENT_RX =
+  /bad-txns-inputs-missingorspent|missing-?inputs|txn-mempool-conflict|bad-txns-spends-conflicting-tx|rejecting replacement/i;
+const FEE_TOO_LOW_RX =
+  /min relay fee not met|mempool min fee not met|min-fee-not-met|insufficient fee|fee too low/i;
+const NODE_REASON_RX = /RPC error\s*-?\d+\s*:\s*([^\n]*?)(?:,\s*Error:|$)/i;
+const BROADCAST_DETAIL_MAX_LEN = 80;
+
+function broadcastErrorText(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; cur !== null && cur !== undefined && depth < 4; depth++) {
+    if (typeof cur === "string") {
+      parts.push(cur);
+      break;
+    }
+    const obj = cur as { message?: unknown; cause?: unknown };
+    parts.push(typeof obj.message === "string" ? obj.message : String(cur));
+    cur = obj.cause;
+  }
+  return parts.join(" | ");
+}
+
+function sanitizeBroadcastDetail(raw: string | undefined): string | null {
+  const clean = String(raw ?? "")
+    .replace(/[0-9a-f]{16,}/gi, "…")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return null;
+  return clean.length > BROADCAST_DETAIL_MAX_LEN
+    ? `${clean.slice(0, BROADCAST_DETAIL_MAX_LEN - 1)}…`
+    : clean;
+}
+
+function networkBroadcastDetail(text: string): string {
+  if (/esplora_unavailable/i.test(text)) return "esplora_unavailable";
+  if (/\b429\b|too many requests|rate.?limit|async sleep failed/i.test(text)) return "rate_limited";
+  if (/timed? ?out|timeout|aborted/i.test(text)) return "timeout";
+  if (/error sending request|failed to fetch|networkerror|network error|load failed/i.test(text)) {
+    return "unreachable";
+  }
+  if (/Response:\s*(?:,\s*Error:|$)/i.test(text)) return "empty_response";
+  return "unknown";
+}
+
+/**
+ * Classify a broadcast error into a structured node verdict vs network failure
+ * (frontend ae73452 parity). `detail` is the sanitized node reason for node
+ * answers, or a short transport code otherwise.
+ */
+export function classifyBroadcastError(err: unknown): {
+  kind: BroadcastFailureKind;
+  detail: string | null;
+} {
+  if (err instanceof WalletError && err.code === "BROADCAST_FAILED") {
+    const existingReason = err.details?.reason;
+    if (typeof existingReason === "string" && KNOWN_BROADCAST_KINDS.has(existingReason)) {
+      const existingDetail = typeof err.details?.detail === "string" ? err.details.detail : null;
+      return { kind: existingReason as BroadcastFailureKind, detail: existingDetail };
+    }
+  }
+  const text = broadcastErrorText(err);
+  const node = NODE_REASON_RX.exec(text);
+  const detail = node ? sanitizeBroadcastDetail(node[1]) : null;
+  if (ALREADY_KNOWN_RX.test(text)) {
+    return { kind: BROADCAST_FAILURE_KINDS.ALREADY_IN_CHAIN, detail };
+  }
+  if (INPUTS_SPENT_RX.test(text)) {
+    return { kind: BROADCAST_FAILURE_KINDS.INPUTS_SPENT, detail };
+  }
+  if (FEE_TOO_LOW_RX.test(text)) {
+    return { kind: BROADCAST_FAILURE_KINDS.FEE_TOO_LOW, detail };
+  }
+  if (node) {
+    return { kind: BROADCAST_FAILURE_KINDS.REJECTED, detail };
+  }
+  return { kind: BROADCAST_FAILURE_KINDS.NETWORK, detail: networkBroadcastDetail(text) };
+}
+
+export interface EsploraAddressUtxo {
+  txid?: string;
+  vout?: number;
+  value?: number;
+  status?: unknown;
+}
 
 /** Test seam — minimal client surface the engine drives. */
 export interface EsploraClientLike {
@@ -84,11 +199,6 @@ export interface EsploraClientLike {
   free?(): void;
 }
 
-// A re-broadcast of a tx already known to the network is SUCCESS, not failure
-// (§7.3) — the resume path stores signedTxHex and re-broadcasts the SAME bytes,
-// so "already in mempool/chain" means the earlier broadcast propagated.
-const ALREADY_KNOWN_RE = /already|duplicate|txn-already-known|transaction already/i;
-
 export interface SyncEngineOptions {
   descriptor: string;
   dataDir: string;
@@ -99,6 +209,8 @@ export interface SyncEngineOptions {
   logger?: Logger;
   /** Tests inject fake clients here (worker path not used with a factory). */
   clientFactory?: (provider: EsploraProvider) => EsploraClientLike;
+  /** Tests inject fetch for raw Esplora REST calls (tip/utxo/tx). Default: globalThis.fetch. */
+  fetchImpl?: typeof fetch;
   syncTimeoutMs?: number;
   coldStartTimeoutMs?: number;
 }
@@ -145,6 +257,7 @@ export class SyncEngine {
   private readonly useWorker: boolean;
   private readonly logger: Logger;
   private readonly clientFactory?: (provider: EsploraProvider) => EsploraClientLike;
+  private readonly fetchImpl?: typeof fetch;
   private readonly syncTimeoutMs: number;
   private readonly coldStartTimeoutMs: number;
 
@@ -167,19 +280,215 @@ export class SyncEngine {
     this.useWorker = options.worker ?? true;
     this.logger = options.logger ?? defaultLogger;
     this.clientFactory = options.clientFactory;
+    this.fetchImpl = options.fetchImpl;
     this.syncTimeoutMs = options.syncTimeoutMs ?? WARM_SYNC_TIMEOUT_MS;
     this.coldStartTimeoutMs = options.coldStartTimeoutMs ?? COLD_START_TIMEOUT_MS;
   }
 
   private buildClient(provider: EsploraProvider): EsploraClientLike {
     if (this.clientFactory) return this.clientFactory(provider);
-    return new EsploraClient(
-      mainnetNetwork(),
-      provider.url,
-      provider.waterfalls,
-      providerConcurrency(provider),
-      false
-    );
+    return createLwkEsploraClient<EsploraClientLike>(lwk, mainnetNetwork(), provider.url, {
+      waterfalls: provider.waterfalls,
+      concurrency: providerConcurrency(provider)
+    });
+  }
+
+  private resolveFetch(): typeof fetch | null {
+    if (this.fetchImpl) return this.fetchImpl;
+    return typeof fetch === "function" ? fetch.bind(globalThis) : null;
+  }
+
+  /**
+   * Distinct Esplora base URLs in preference order (frontend 6584dfa parity).
+   * The default chain lists waterfalls + vanilla on the same backend proxy URL,
+   * so deduplicating avoids hitting the exact same endpoint twice for raw
+   * Esplora REST calls. Enforces HTTPS (or loopback HTTP for local test/dev).
+   */
+  resolveDistinctEsploraUrls(): string[] {
+    const startIndex =
+      this.providers.length > 0 ? Math.min(this.lastGoodProviderIndex, this.providers.length - 1) : 0;
+    const seen = new Set<string>();
+    const urls: string[] = [];
+    for (let step = 0; step < this.providers.length; step++) {
+      const rawUrl = this.providers[(startIndex + step) % this.providers.length]?.url;
+      if (!rawUrl || !isAllowedEsploraUrl(rawUrl)) continue;
+      const url = rawUrl.replace(/\/+$/, "");
+      if (!seen.has(url)) {
+        seen.add(url);
+        urls.push(url);
+      }
+    }
+    return urls;
+  }
+
+  private async fetchTextWithTimeout(
+    url: string,
+    maxBytes: number,
+    init: RequestInit = {},
+    readErrorBody = false
+  ): Promise<{ ok: boolean; status: number; text: string }> {
+    const doFetch = this.resolveFetch();
+    if (!doFetch) throw new Error("No fetch implementation available");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ESPLORA_REST_TIMEOUT_MS);
+    try {
+      const res = await doFetch(url, {
+        ...init,
+        credentials: "omit",
+        redirect: "error",
+        signal: controller.signal
+      });
+      const ok = Boolean(res?.ok);
+      const status = Number(res?.status ?? 0);
+      if (!ok && !readErrorBody) {
+        try {
+          await res?.body?.cancel?.();
+        } catch {
+          // best effort
+        }
+        return { ok: false, status, text: "" };
+      }
+      const text = await readBoundedResponseText(res, maxBytes);
+      return { ok, status, text };
+    } finally {
+      // Keep the AbortController timer alive THROUGH reading the response body.
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Read the current Liquid tip block height directly from the wallet's own
+   * Esplora chain (`GET /blocks/tip/height`, frontend 6584dfa parity). Returns
+   * null when Esplora could not be reached.
+   */
+  async getChainTipHeight(): Promise<number | null> {
+    for (const base of this.resolveDistinctEsploraUrls()) {
+      try {
+        const res = await this.fetchTextWithTimeout(`${base}/blocks/tip/height`, MAX_ESPLORA_SMALL_BYTES);
+        if (!res.ok) continue;
+        const raw = res.text.trim();
+        if (!/^\d+$/.test(raw)) continue;
+        const height = Number.parseInt(raw, 10);
+        if (Number.isSafeInteger(height) && height > 0) return height;
+      } catch {
+        // try the next provider
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Fetch a raw Liquid transaction hex from the wallet's own Esplora chain
+   * (`GET /tx/:txid/hex`, frontend 6584dfa parity). Used by trustless swap
+   * claim/refund recovery when the swap backend is unreachable or retired.
+   */
+  async fetchRawTxHex(txid: string): Promise<string | null> {
+    if (typeof txid !== "string" || !/^[0-9a-f]{64}$/i.test(txid)) return null;
+    const cleanTxid = txid.toLowerCase();
+    for (const base of this.resolveDistinctEsploraUrls()) {
+      try {
+        const res = await this.fetchTextWithTimeout(
+          `${base}/tx/${cleanTxid}/hex`,
+          MAX_ESPLORA_TX_HEX_BYTES
+        );
+        if (!res.ok) continue;
+        const hexText = res.text.trim();
+        if (hexText.length > 0 && hexText.length % 2 === 0 && /^[0-9a-f]+$/i.test(hexText)) {
+          return hexText;
+        }
+      } catch {
+        // try the next provider
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Fetch unspent outputs for a Liquid address via the wallet's own Esplora
+   * chain (`GET /address/:addr/utxo`, frontend 6584dfa parity). Used by
+   * trustless swap recovery to verify a lockup is still unspent and discover
+   * candidate lockup txids without relying on the swap backend.
+   */
+  async fetchAddressUtxos(address: string): Promise<EsploraAddressUtxo[] | null> {
+    if (typeof address !== "string" || !/^[a-zA-Z0-9]{20,200}$/.test(address)) return null;
+    for (const base of this.resolveDistinctEsploraUrls()) {
+      try {
+        const res = await this.fetchTextWithTimeout(
+          `${base}/address/${encodeURIComponent(address)}/utxo`,
+          MAX_ESPLORA_UTXO_BYTES
+        );
+        if (!res.ok) continue;
+        const data: unknown = JSON.parse(res.text);
+        if (Array.isArray(data)) return data as EsploraAddressUtxo[];
+      } catch {
+        // try the next provider
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Broadcast a signed raw Liquid transaction hex directly through the wallet's
+   * Esplora chain (`POST /tx`, frontend 6584dfa parity). Used as the trustless
+   * broadcast fallback for script-path swap claims and timeout refunds when the
+   * swap backend is offline. Stops immediately on definitive 4xx node verdicts
+   * (except 429 rate-limits).
+   */
+  async broadcastRawTxHex(txHex: string): Promise<{ id: string }> {
+    if (
+      typeof txHex !== "string" ||
+      txHex.length === 0 ||
+      txHex.length % 2 !== 0 ||
+      !/^[0-9a-f]+$/i.test(txHex)
+    ) {
+      throw new WalletError("BROADCAST_FAILED", "Invalid raw transaction hex");
+    }
+    let lastErr: Error = new WalletError("BROADCAST_FAILED", "No Esplora provider available for broadcast");
+    for (const base of this.resolveDistinctEsploraUrls()) {
+      try {
+        const res = await this.fetchTextWithTimeout(
+          `${base}/tx`,
+          MAX_ESPLORA_SMALL_BYTES,
+          {
+            method: "POST",
+            headers: { "Content-Type": "text/plain" },
+            body: txHex
+          },
+          true
+        );
+        const text = res.text.trim();
+        if (res.ok) {
+          if (!/^[0-9a-f]{64}$/i.test(text)) {
+            const detail = sanitizeBroadcastDetail(text) ?? "empty";
+            throw new WalletError("BROADCAST_FAILED", `Unexpected Esplora broadcast response: ${detail}`);
+          }
+          return { id: text.toLowerCase() };
+        }
+        const detail = sanitizeBroadcastDetail(text);
+        const err = new WalletError(
+          "BROADCAST_FAILED",
+          detail || `Esplora broadcast HTTP ${res.status}`,
+          {
+            details: { status: res.status }
+          }
+        );
+        // 4xx is a definitive node verdict (e.g. non-final, already spent) — do not retry.
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          throw err;
+        }
+        lastErr = err;
+      } catch (err) {
+        const status =
+          err instanceof WalletError && typeof err.details?.status === "number"
+            ? err.details.status
+            : undefined;
+        if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+          throw err;
+        }
+        lastErr = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+    throw lastErr;
   }
 
   /**
@@ -541,12 +850,40 @@ export class SyncEngine {
 
   /**
    * Broadcast a finalized PSET through the provider chain (rotation from
-   * lastGoodProviderIndex; BROADCAST_FAILED only when ALL providers refuse —
-   * parity with wallet.js broadcastFinalized).
+   * lastGoodProviderIndex; parity with wallet.js broadcastFinalized + ae73452).
+   *
+   * Node verdicts (inputs_spent, fee_too_low, rejected) stop rotation
+   * immediately and surface structured `details.{reason, detail, retryable,
+   * unanswered}`; `already_in_chain` for our own txid counts as success; only a
+   * missing/network answer rotates to the next provider.
    */
   async broadcast(pset: Pset): Promise<string> {
+    let localTxid: string | null = null;
+    try {
+      const tx = (pset as unknown as { extractTx?: () => LwkTransaction }).extractTx?.();
+      if (tx) {
+        try {
+          localTxid = tx.txid().toString();
+        } finally {
+          try {
+            tx.free();
+          } catch {
+            // best effort
+          }
+        }
+      }
+    } catch {
+      // Test fakes may pass a stub PSET without extractTx — best effort.
+    }
+
     const startIndex = Math.min(this.lastGoodProviderIndex, this.providers.length - 1);
     const failures: string[] = [];
+    let unanswered = false;
+    let lastClassified: { kind: BroadcastFailureKind; detail: string | null } = {
+      kind: BROADCAST_FAILURE_KINDS.NETWORK,
+      detail: "unknown"
+    };
+
     for (let step = 0; step < this.providers.length; step++) {
       const idx = (startIndex + step) % this.providers.length;
       const provider = this.providers[idx]!;
@@ -556,14 +893,49 @@ export class SyncEngine {
         this.lastGoodProviderIndex = idx;
         return typeof txid === "string" ? txid : String(txid);
       } catch (err) {
-        failures.push(`${provider.name}: ${String((err as Error)?.message ?? err)}`);
+        const classified = classifyBroadcastError(err);
+        lastClassified = classified;
+        if (classified.kind === BROADCAST_FAILURE_KINDS.ALREADY_IN_CHAIN && localTxid) {
+          this.lastGoodProviderIndex = idx;
+          this.logger.info("broadcast: tx already known — treating as success", {
+            provider: provider.name,
+            txid: localTxid
+          });
+          return localTxid;
+        }
+        const message = String((err as Error)?.message ?? err);
+        failures.push(`${provider.name}: ${message}`);
+        if (classified.kind !== BROADCAST_FAILURE_KINDS.NETWORK) {
+          throw new WalletError(
+            "BROADCAST_FAILED",
+            `Broadcast rejected (${classified.kind}${classified.detail ? `: ${classified.detail}` : ""}) — ${failures.join(" | ")}`,
+            {
+              cause: err,
+              details: {
+                reason: classified.kind,
+                detail: classified.detail,
+                retryable: classified.kind === BROADCAST_FAILURE_KINDS.INPUTS_SPENT,
+                unanswered
+              }
+            }
+          );
+        }
+        unanswered = true;
       } finally {
         client.free?.();
       }
     }
     throw new WalletError(
       "BROADCAST_FAILED",
-      `Broadcast rejected by all providers (${failures.join(" | ")})`
+      `Broadcast rejected by all providers (${failures.join(" | ")})`,
+      {
+        details: {
+          reason: lastClassified.kind,
+          detail: lastClassified.detail,
+          retryable: true,
+          unanswered: true
+        }
+      }
     );
   }
 
@@ -572,13 +944,20 @@ export class SyncEngine {
    * The bytes are NEVER re-derived — the caller re-broadcasts exactly what it
    * signed and persisted, so this can never double-pay. A provider reporting
    * the tx as already known/duplicate is treated as SUCCESS (the earlier
-   * broadcast propagated); BROADCAST_FAILED only when ALL providers hard-fail.
+   * broadcast propagated); definitive node verdicts stop rotation immediately;
+   * BROADCAST_FAILED only when rejected or ALL providers fail.
    * A fresh Transaction is parsed per attempt (wasm objects are consumed).
    */
   async broadcastRawTx(txHex: string): Promise<string> {
     const localTxid = Transaction.fromString(txHex).txid().toString();
     const startIndex = Math.min(this.lastGoodProviderIndex, this.providers.length - 1);
     const failures: string[] = [];
+    let unanswered = false;
+    let lastClassified: { kind: BroadcastFailureKind; detail: string | null } = {
+      kind: BROADCAST_FAILURE_KINDS.NETWORK,
+      detail: "unknown"
+    };
+
     for (let step = 0; step < this.providers.length; step++) {
       const idx = (startIndex + step) % this.providers.length;
       const provider = this.providers[idx]!;
@@ -595,8 +974,9 @@ export class SyncEngine {
         // already-known branch below.
         return localTxid;
       } catch (err) {
-        const message = String((err as Error)?.message ?? err);
-        if (ALREADY_KNOWN_RE.test(message)) {
+        const classified = classifyBroadcastError(err);
+        lastClassified = classified;
+        if (classified.kind === BROADCAST_FAILURE_KINDS.ALREADY_IN_CHAIN) {
           this.lastGoodProviderIndex = idx;
           this.logger.info("re-broadcast: tx already known — treating as success", {
             provider: provider.name,
@@ -604,14 +984,39 @@ export class SyncEngine {
           });
           return localTxid;
         }
+        const message = String((err as Error)?.message ?? err);
         failures.push(`${provider.name}: ${message}`);
+        if (classified.kind !== BROADCAST_FAILURE_KINDS.NETWORK) {
+          throw new WalletError(
+            "BROADCAST_FAILED",
+            `Re-broadcast rejected (${classified.kind}${classified.detail ? `: ${classified.detail}` : ""}) — ${failures.join(" | ")}`,
+            {
+              cause: err,
+              details: {
+                reason: classified.kind,
+                detail: classified.detail,
+                retryable: classified.kind === BROADCAST_FAILURE_KINDS.INPUTS_SPENT,
+                unanswered
+              }
+            }
+          );
+        }
+        unanswered = true;
       } finally {
         client.free?.();
       }
     }
     throw new WalletError(
       "BROADCAST_FAILED",
-      `Re-broadcast rejected by all providers (${failures.join(" | ")})`
+      `Re-broadcast rejected by all providers (${failures.join(" | ")})`,
+      {
+        details: {
+          reason: lastClassified.kind,
+          detail: lastClassified.detail,
+          retryable: true,
+          unanswered: true
+        }
+      }
     );
   }
 }
@@ -622,4 +1027,58 @@ class ApplyDriftError extends Error {
     super(message);
     this.name = "ApplyDriftError";
   }
+}
+
+function isAllowedEsploraUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol === "http:") {
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  }
+  return false;
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  if (res?.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Esplora response exceeded ${maxBytes} bytes`);
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // best effort
+      }
+    }
+  }
+  const text =
+    typeof res?.text === "function"
+      ? String(await res.text())
+      : typeof res?.json === "function"
+        ? JSON.stringify(await res.json())
+        : "";
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`Esplora response exceeded ${maxBytes} bytes`);
+  }
+  return text;
 }

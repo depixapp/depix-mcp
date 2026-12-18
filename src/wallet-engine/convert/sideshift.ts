@@ -723,6 +723,7 @@ export class SideShiftNamespace {
  */
 function defaultSendUsdt(hooks: ConvertWalletHooks): SendUsdt {
   return async ({ depositAddress, amountSats, brlCents }) => {
+    await hooks.ensureFreshView?.();
     const wollet = await hooks.ensureWollet();
     const network = mainnetNetwork();
     let addr: InstanceType<typeof Address>;

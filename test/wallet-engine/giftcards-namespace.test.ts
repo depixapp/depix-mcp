@@ -163,6 +163,7 @@ async function restore(opts: {
     passphrase: PASSPHRASE,
     mnemonic: KNOWN_MNEMONIC,
     quotes: opts.quotes ?? QUOTES,
+    sync: { providers: [] },
     ...(opts.guardrails ? { guardrails: opts.guardrails } : {}),
     boltz: { client: opts.boltzClient ?? fakeBoltzClient(), verifyLockup: vi.fn(async () => {}) },
     giftcards: { config: fakeConfig(opts.config ?? ENABLED_CONFIG), cryptorefills: cr.client }

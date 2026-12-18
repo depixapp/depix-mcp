@@ -381,6 +381,10 @@ export const checkoutListItemShape = {
   depix_discount_pct: z.number().int().nullable().optional(),
   depix_due_cents: z.number().int().nullable().optional(),
   rejection_reasons: z.array(z.string()),
+  // Payer name + Liquid settlement txid (OpenAPI 0.54.0). Optional for older
+  // deployments; null is preserved when reported.
+  payer_name: z.string().nullable().optional(),
+  blockchain_tx_id: z.string().nullable().optional(),
   // Same optionality reasoning (these arrived in OpenAPI 0.31.0), same null
   // semantics as the detail read: null is an answer ("no hold decision
   // recorded"), not a missing value — see checkoutDetailOutput.
@@ -770,6 +774,15 @@ const ticketObject = z.object({
   last_activity_at: z.string().describe("Timestamp of the last user/admin message (UTC)."),
   closed_reason: z.string().nullable().describe("'user' | 'admin' | 'auto'; null while open."),
   closed_at: z.string().nullable().describe("Close timestamp (UTC); null while open."),
+  rating: z
+    .number()
+    .int()
+    .min(0)
+    .max(10)
+    .nullable()
+    .optional()
+    .describe("Satisfaction score (0–10) submitted by the ticket owner; null until rated."),
+  rated_at: z.string().nullable().optional().describe("Rating timestamp (UTC); null until rated."),
 });
 
 // Allowed attachment types + size, mirroring the backend allowlist / 3 MB cap.
@@ -823,6 +836,10 @@ export const getSupportTicketInput = {
 export const getSupportTicketOutput = {
   ticket: ticketObject,
   messages: z.array(ticketMessageObject).describe("Full message thread, oldest first."),
+  support_typing: z
+    .boolean()
+    .optional()
+    .describe("True while the support assistant is actively composing a reply for this ticket."),
 };
 
 export const listSupportTicketsInput = {
@@ -948,6 +965,7 @@ export const getVaultStatusInput = {} as const;
 
 export const getVaultStatusOutput = {
   vault_active: z.boolean().describe("Whether the Cofre (deposit-hold) mechanism is switched on at all."),
+  policy_version: z.string().optional().describe("Version of the Cofre policy that produced these numbers."),
   vault_window_hours: z
     .number()
     .nullable()
@@ -970,10 +988,72 @@ export const getVaultStatusOutput = {
       available_cents: z.number().int().nullable().optional(),
       window_days: z.number().int().nullable().optional(),
       resets_at: z.string().nullable().optional(),
+      pinned: z.boolean().optional(),
       first_deposit_pending: z.boolean().optional(),
     })
     .nullable()
     .describe("The rolling receive cap and how much of it is left this window."),
+  instant: z
+    .object({
+      enabled: z.boolean().optional(),
+      max_per_tx_cents: z.number().int().nullable().optional(),
+      cap_cents: z.number().int().nullable().optional(),
+      used_cents: z.number().int().nullable().optional(),
+      window_days: z.number().int().nullable().optional(),
+      graduation_completed: z.boolean().optional(),
+      deposits_settled: z.number().int().nullable().optional(),
+      deposits_required: z.number().int().nullable().optional(),
+      identity_ok: z.boolean().optional(),
+      graduation_hold_hours: z.number().int().nullable().optional(),
+      graduation_per_tx_cents: z.number().int().nullable().optional(),
+      graduation_first_max_cents: z.number().int().nullable().optional(),
+    })
+    .passthrough()
+    .optional()
+    .describe("Instant-settlement limits and graduation state."),
+  progress: z
+    .object({
+      account_age_days: z.number().int().nullable().optional(),
+      matured_volume_cents: z.number().int().nullable().optional(),
+      next_level: z
+        .object({
+          level: z.number().int().nullable().optional(),
+          cap_cents: z.number().int().nullable().optional(),
+          window_hours: z.number().int().nullable().optional(),
+          min_age_days: z.number().int().nullable().optional(),
+          min_volume_cents: z.number().int().nullable().optional(),
+          current_age_days: z.number().int().nullable().optional(),
+          current_volume_cents: z.number().int().nullable().optional(),
+          missing_age_days: z.number().int().nullable().optional(),
+          missing_volume_cents: z.number().int().nullable().optional(),
+        })
+        .passthrough()
+        .nullable()
+        .optional(),
+    })
+    .passthrough()
+    .optional()
+    .describe("Automatic ladder inputs and gap to the next trust level."),
+  merchant_tools: z
+    .object({
+      verified: z.boolean().optional(),
+    })
+    .passthrough()
+    .optional()
+    .describe("Whether merchant tools (checkouts and products) are unlocked."),
+  kyc: z
+    .object({
+      available: z.boolean().optional(),
+      mode: z.string().nullable().optional(),
+      booking_url: z.string().nullable().optional(),
+      target_level: z.number().int().nullable().optional(),
+      eligible: z.boolean().optional(),
+      status: z.string().nullable().optional(),
+      ineligible_reason: z.string().nullable().optional(),
+    })
+    .passthrough()
+    .optional()
+    .describe("In-app Video KYC status and eligibility."),
 } as const;
 
 export const listWebhookLogsInput = {

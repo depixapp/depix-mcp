@@ -17,8 +17,11 @@
 // uses via lwk-dart.
 
 import { SideSwapError } from "../errors.js";
+import { SIDESWAP_PARTNER_API_KEY } from "./sideswap-partner.js";
 
 export const SIDESWAP_WS_URL = "wss://api.sideswap.io/json-rpc-ws";
+export const SIDESWAP_USER_AGENT = "DepixApp";
+export const SIDESWAP_CLIENT_VERSION = "mcp-1";
 
 /** SideSwap transport/protocol error codes (parity with the frontend SS_ERROR). */
 export const SS_ERROR = Object.freeze({
@@ -32,6 +35,12 @@ export const SS_ERROR = Object.freeze({
 } as const);
 
 const RPC_TIMEOUT_MS = 15_000;
+// login_client holds every other request on the socket, so it gets a shorter
+// leash than a normal RPC: past this the swap proceeds unattributed (18df5ab).
+const LOGIN_TIMEOUT_MS = 5_000;
+// Consecutive sockets that may close before answering login_client before we
+// report the failure via onLoginFailed (18df5ab).
+const LOGIN_CLOSE_LIMIT = 3;
 const RECONNECT_DELAYS = [250, 500, 1000, 2000, 4000, 8000];
 const MAX_RECONNECT_ATTEMPTS = 10;
 const MAX_PSET_BYTES = 1_500_000; // 1.5 MB sanity cap on server-supplied PSETs
@@ -183,6 +192,17 @@ export interface SideSwapClientOptions {
   onFatal?: (err: SideSwapError) => void;
   onConnectionLost?: () => void;
   onReconnected?: () => void;
+  /**
+   * Called at most ONCE per client instance when partner `login_client` fails
+   * (rejected, timed out after 5s, or 3 consecutive sockets closed before
+   * answering). Swaps continue unattributed (frontend 18df5ab parity).
+   */
+  onLoginFailed?: (err: SideSwapError) => void;
+  /**
+   * Partner API key for `login_client` fee-share attribution. Defaults to the
+   * baked/env `SIDESWAP_PARTNER_API_KEY`; empty string = no login sent.
+   */
+  partnerApiKey?: string;
   /** Test-only: skip the automatic list_markets fetch and use this canned list. */
   presetMarkets?: Market[];
 }
@@ -223,6 +243,18 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
   const WS: WebSocketCtor = resolvedWs;
   const OPEN = WS.OPEN ?? 1;
 
+  const rawPartnerKey = options.partnerApiKey ?? SIDESWAP_PARTNER_API_KEY;
+  const apiKey = typeof rawPartnerKey === "string" ? rawPartnerKey.trim() : "";
+
+  // Settles (never rejects) once login_client has an outcome on the CURRENT
+  // socket. null = no login in flight or none needed. Each new socket replaces
+  // it. A request that waited on it is bound to the socket it was issued on
+  // and fails CONNECTION_LOST if that socket closed (see rpc()).
+  let loginGate: Promise<void> | null = null;
+  let loginFailureReported = false;
+  // Consecutive sockets that closed before answering login_client.
+  let loginCloses = 0;
+
   let ws: WebSocketLike | null = null;
   let nextId = 1;
   let connected = false;
@@ -253,14 +285,17 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
     pending.clear();
   }
 
-  function resubscribeAll(): void {
-    for (const [key, sub] of subscriptions.entries()) {
+  // `only` (optional): replay just these entries, and only while each is still
+  // the live one under its key. Omitted = every subscription (no-key path).
+  function resubscribeAll(only?: Map<string, Subscription>): void {
+    for (const [key, sub] of (only ?? subscriptions).entries()) {
+      if (only && subscriptions.get(key) !== sub) continue;
       try {
         sub.onPreResubscribe?.();
       } catch {
         /* best-effort */
       }
-      rpc(sub.method, sub.subParams)
+      sendRpc(sub.method, sub.subParams)
         .then((res) => {
           try {
             sub.onResubscribed?.(res);
@@ -275,12 +310,69 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
     }
   }
 
-  function handleOpen(): void {
-    connected = true;
-    const wasReconnect = reconnectAttempt > 0;
-    reconnectAttempt = 0;
+  function scrubApiKey(message: string): string {
+    if (!apiKey || !message.includes(apiKey)) return message;
+    return message.split(apiKey).join("[redacted]");
+  }
+
+  function reportLoginFailure(err: SideSwapError): void {
+    if (loginFailureReported) return;
+    loginFailureReported = true;
+    try {
+      options.onLoginFailed?.(err);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  // Log this socket in with the partner key (18df5ab parity). Returns a
+  // promise that always resolves (a failed login must not block the swap) and
+  // installs it as `loginGate` so rpc() holds every other request until it
+  // settles. Never leaks `apiKey` into error messages or callbacks.
+  function startLogin(): Promise<void> {
+    const socket = ws;
+    const gate = sendRpc(
+      "login_client",
+      {
+        api_key: apiKey,
+        cookie: null,
+        user_agent: SIDESWAP_USER_AGENT,
+        version: SIDESWAP_CLIENT_VERSION
+      },
+      LOGIN_TIMEOUT_MS
+    )
+      .then(() => {
+        loginCloses = 0;
+      })
+      .catch((err: unknown) => {
+        if (destroyed) return;
+        const ssErr =
+          err instanceof SideSwapError
+            ? err
+            : ssError(SS_ERROR.SERVER_ERROR, "SideSwap partner login failed");
+        if (ssErr.code === SS_ERROR.CONNECTION_LOST) {
+          loginCloses++;
+          if (loginCloses < LOGIN_CLOSE_LIMIT) return;
+        } else if (socket !== ws) {
+          return;
+        }
+        // Defensive: never surface an error message that echoes the key.
+        const safeErr =
+          apiKey && ssErr.message.includes(apiKey)
+            ? ssError(ssErr.code, scrubApiKey(ssErr.message))
+            : ssErr;
+        reportLoginFailure(safeErr);
+      })
+      .finally(() => {
+        if (loginGate === gate) loginGate = null;
+      });
+    loginGate = gate;
+    return gate;
+  }
+
+  function initSocketNoLogin(wasReconnect: boolean): void {
     if (!options.presetMarkets) {
-      rpc("market", { list_markets: {} })
+      sendRpc("market", { list_markets: {} })
         .then((res) => {
           markets = (res as { list_markets?: { markets?: Market[] } })?.list_markets?.markets ?? [];
           resubscribeAll();
@@ -306,6 +398,52 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
         }
       }
     }
+  }
+
+  function handleOpen(): void {
+    connected = true;
+    const wasReconnect = reconnectAttempt > 0;
+    reconnectAttempt = 0;
+    // No partner key: keep the original synchronous open path.
+    if (!apiKey) {
+      initSocketNoLogin(wasReconnect);
+      return;
+    }
+    // login_client goes out FIRST on every socket. list_markets follows at
+    // once: it earns no fee, and market callers only wait 3s for markets, so
+    // it must not queue behind a slow login. Resubscribe waits for BOTH, so
+    // replayed quote streams are attributed.
+    const socket = ws;
+    // Only streams that existed BEFORE this socket are replayed. One started
+    // during the login window has its own start_quotes held by loginGate;
+    // replaying it too would open a duplicate server-side stream.
+    const toReplay = new Map(subscriptions);
+    const login = startLogin();
+    const marketsReady = options.presetMarkets
+      ? Promise.resolve(true)
+      : sendRpc("market", { list_markets: {} }).then(
+          (res) => {
+            if (socket === ws) {
+              markets = (res as { list_markets?: { markets?: Market[] } })?.list_markets?.markets ?? [];
+            }
+            return true;
+          },
+          () => {
+            if (socket === ws) markets = [];
+            return false;
+          }
+        );
+    void Promise.all([login, marketsReady]).then(([, marketsOk]) => {
+      if (destroyed || socket !== ws || !connected) return;
+      resubscribeAll(toReplay);
+      if (wasReconnect && marketsOk) {
+        try {
+          options.onReconnected?.();
+        } catch {
+          /* best-effort */
+        }
+      }
+    });
   }
 
   // Given a fromAsset→toAsset direction, return candidate market shapes in
@@ -347,7 +485,7 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
       pending.delete(msg.id);
       clearTimeout(entry.timer);
       if (msg.error) {
-        entry.reject(ssError(SS_ERROR.SERVER_ERROR, msg.error.message ?? "SideSwap server error"));
+        entry.reject(ssError(SS_ERROR.SERVER_ERROR, scrubApiKey(msg.error.message ?? "SideSwap server error")));
       } else {
         entry.resolve(msg.result);
       }
@@ -356,7 +494,9 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
 
     // Per JSON-RPC 2.0, an uncorrelated parse/request error arrives with id:null.
     if (msg.id === null && msg.error) {
-      clearPending(ssError(SS_ERROR.SERVER_ERROR, msg.error.message ?? "SideSwap server error (id=null)"));
+      clearPending(
+        ssError(SS_ERROR.SERVER_ERROR, scrubApiKey(msg.error.message ?? "SideSwap server error (id=null)"))
+      );
       return;
     }
 
@@ -439,7 +579,34 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
     }
   }
 
-  function rpc(method: string, params: unknown): Promise<unknown> {
+  // Send a JSON-RPC request and await the response. While this socket's partner
+  // login is in flight, every caller waits for it so nothing (quote, peg, swap)
+  // reaches SideSwap unattributed ahead of the login. A request that waited is
+  // bound to the socket it was issued on: if that socket closed meanwhile it
+  // fails CONNECTION_LOST and is never replayed on the next socket.
+  function rpc(method: string, params: unknown, shouldAbort?: () => boolean): Promise<unknown> {
+    const gate = loginGate;
+    if (!gate || !connected) {
+      if (shouldAbort?.()) {
+        return Promise.reject(ssError(SS_ERROR.CONNECTION_LOST, "RPC aborted"));
+      }
+      return sendRpc(method, params);
+    }
+    const socket = ws;
+    return gate.then(() => {
+      if (shouldAbort?.()) {
+        throw ssError(SS_ERROR.CONNECTION_LOST, "RPC aborted during partner login");
+      }
+      if (destroyed || socket !== ws || !connected) {
+        throw ssError(SS_ERROR.CONNECTION_LOST, "WebSocket closed during partner login");
+      }
+      return sendRpc(method, params);
+    });
+  }
+
+  // Raw request on the current socket, no login gate. Internal use only:
+  // login_client itself, and the post-login list_markets / resubscribe.
+  function sendRpc(method: string, params: unknown, timeoutMs: number = RPC_TIMEOUT_MS): Promise<unknown> {
     if (!connected) {
       return Promise.reject(ssError(SS_ERROR.NOT_CONNECTED, "Not connected to SideSwap"));
     }
@@ -448,7 +615,7 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(ssError(SS_ERROR.TIMEOUT, `RPC timeout: ${method}`));
-      }, RPC_TIMEOUT_MS);
+      }, timeoutMs);
       pending.set(id, { resolve, reject, timer });
       const sent = rawSend({ jsonrpc: "2.0", id, method, params });
       if (!sent) {
@@ -509,6 +676,7 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
 
   function disconnect(): void {
     destroyed = true;
+    loginGate = null;
     cancelReconnect();
     if (connectingTimer !== null) {
       clearTimeout(connectingTimer);
@@ -660,7 +828,7 @@ export function createSideSwapClient(options: SideSwapClientOptions = {}): SideS
       sellingQuote = market.asset_type === "Quote";
       const subParams = buildSubParams(market);
       subscriptions.set(key, { method: "market", subParams, onError, cleanup, onResubscribed, onPreResubscribe });
-      rpc("market", subParams)
+      rpc("market", subParams, () => cancelled)
         .then((res) => onResubscribed(res))
         .catch((err) => {
           if (cancelled) return;

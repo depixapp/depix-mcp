@@ -24,7 +24,7 @@ import { arr, numOrNull, rec, str, strOrNull } from "./access.js";
 
 /** Map a backend ticket row to the tool shape (explicit fields; extras dropped). */
 function normalizeTicket(raw: Record<string, unknown>) {
-  return {
+  const out: Record<string, unknown> = {
     id: str(raw.id),
     opener_type: str(raw.opener_type),
     status: str(raw.status),
@@ -35,6 +35,9 @@ function normalizeTicket(raw: Record<string, unknown>) {
     closed_reason: strOrNull(raw.closed_reason),
     closed_at: strOrNull(raw.closed_at),
   };
+  if ("rating" in raw) out.rating = numOrNull(raw.rating);
+  if ("rated_at" in raw) out.rated_at = strOrNull(raw.rated_at);
+  return out;
 }
 
 /** Map a backend ticket_messages row to the tool shape (explicit fields). */
@@ -71,10 +74,11 @@ export async function getSupportTicket(client: ApiClient, args: { id: string }) 
     tool: "get_support_ticket",
   });
   const d = rec(data);
-  return {
-    ticket: normalizeTicket(rec(d.ticket)),
-    messages: arr(d.messages).map((m) => normalizeMessage(rec(m))),
-  };
+  const ticket = normalizeTicket(rec(d.ticket));
+  const messages = arr(d.messages).map((m) => normalizeMessage(rec(m)));
+  return typeof d.support_typing === "boolean"
+    ? { ticket, messages, support_typing: d.support_typing }
+    : { ticket, messages };
 }
 
 export async function listSupportTickets(client: ApiClient, args: { limit: number; offset: number }) {

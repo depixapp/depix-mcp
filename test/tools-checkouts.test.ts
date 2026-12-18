@@ -603,6 +603,44 @@ describe("list_checkouts (spec §4.1)", () => {
 
     expect(z.object(s.listCheckoutsOutput).safeParse(out).success).toBe(true);
   });
+
+  it("carries payer_name and blockchain_tx_id through when present (null included) and omits when absent", async () => {
+    const base = {
+      status: "completed",
+      amount: 2500,
+      description: null,
+      created_at: "2026-07-30 12:00:00",
+      expires_at: "2026-07-30 12:20:00",
+      is_live: 1,
+      processing_at: null,
+      approved_at: null,
+      metadata: null,
+      product_name: null,
+      rejection_reasons: [],
+    };
+    const { client } = makeClient([
+      {
+        status: 200,
+        json: {
+          checkouts: [
+            { ...base, id: "chk_paid", payer_name: "Maria Silva", blockchain_tx_id: "aa".repeat(32) },
+            { ...base, id: "chk_depix", payer_name: null, blockchain_tx_id: null },
+            { ...base, id: "chk_old" },
+          ],
+          stats: { total: 3, pending: 0, completed: 3, completed_amount: 7500 },
+          limit: 50,
+          offset: 0,
+        },
+      },
+    ]);
+    const out = await listCheckouts(client, { limit: 50, offset: 0 });
+    expect(out.checkouts[0]).toMatchObject({ payer_name: "Maria Silva", blockchain_tx_id: "aa".repeat(32) });
+    expect(out.checkouts[1]).toHaveProperty("payer_name", null);
+    expect(out.checkouts[1]).toHaveProperty("blockchain_tx_id", null);
+    expect(out.checkouts[2]).not.toHaveProperty("payer_name");
+    expect(out.checkouts[2]).not.toHaveProperty("blockchain_tx_id");
+    expect(z.object(s.listCheckoutsOutput).safeParse(out).success).toBe(true);
+  });
 });
 
 describe("simulate_checkout_payment (spec §4.1)", () => {

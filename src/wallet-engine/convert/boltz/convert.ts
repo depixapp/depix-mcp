@@ -14,6 +14,7 @@
 
 import type { GuardrailDestination } from "../../guardrails/allowlist.js";
 import type { Logger } from "../../logger.js";
+import type { EsploraAddressUtxo } from "../../sync/sync.js";
 import { hex } from "@scure/base";
 import { BoltzClient } from "./client.js";
 import { deriveReverseSecrets } from "./keys.js";
@@ -38,6 +39,7 @@ import {
   type SubmarineRefundRecord
 } from "./refund.js";
 import {
+  REVERSE_PHASE,
   receiveViaLightning,
   resumeReverseSwap,
   getReverseLimits,
@@ -94,6 +96,16 @@ export interface BoltzWalletContext {
   }) => Promise<{ txid: string }>;
   /** Backup-gated receive address (refund on send / claim on receive). */
   getReceiveAddress: () => Promise<string>;
+  /**
+   * Optional trustless Esplora recovery hooks (frontend 6584dfa / 7edc86c /
+   * 7369b40 parity). Wired by DepixWallet from SyncEngine so swap claims,
+   * timeout refunds, and watch-cleanup verification work even when the
+   * originating swap provider (e.g. retired Boltz/Coinos) is offline or hostile.
+   */
+  getChainTipHeight?: () => Promise<number | null>;
+  fetchRawTxHex?: (txid: string) => Promise<string | null>;
+  fetchAddressUtxos?: (address: string) => Promise<EsploraAddressUtxo[] | null>;
+  broadcastRawTxHex?: (txHex: string) => Promise<{ id: string }>;
 }
 
 /** Test/advanced overrides so the flows never touch real Boltz crypto/network. */
@@ -249,6 +261,136 @@ export class BoltzConvert {
     this.logger = ctx.logger;
   }
 
+  /**
+   * Maximum unspent UTXO candidates fetched from Esplora per lockup address
+   * (bounds RPC work against dust-spamming an HTLC address, 7edc86c parity).
+   */
+  private static readonly MAX_LOCKUP_UTXO_CANDIDATES = 10;
+
+  /**
+   * Read the L-BTC chain tip preferring the wallet's own Esplora chain over
+   * the swap backend — an offline/retired provider cannot tell us whether a
+   * swap's timelock has passed.
+   */
+  private async getChainHeightWithFallback(provider: SwapProvider): Promise<number | null> {
+    if (typeof this.ctx.getChainTipHeight === "function") {
+      try {
+        const tip = await this.ctx.getChainTipHeight();
+        if (tip !== null && Number.isFinite(tip) && tip > 0) return tip;
+      } catch {
+        // fall back to swap provider
+      }
+    }
+    return this.clientFor(provider).getChainHeight("L-BTC");
+  }
+
+  /**
+   * Fetch candidate unspent lockup tx hexes directly from the wallet's Esplora
+   * chain (frontend 7edc86c parity). Queries live `/address/:addr/utxo` FIRST
+   * so a spent `lockupTxid` is never reused and a dust decoy at `utxos[0]`
+   * cannot mask the real lockup.
+   */
+  private async fetchLockupCandidatesFromEsplora(record: {
+    lockupAddress?: string;
+    lockupTxid?: string;
+  }): Promise<{ hexes: string[]; utxoCount: number | null; unknownUtxoCount: boolean }> {
+    if (typeof this.ctx.fetchRawTxHex !== "function") {
+      return { hexes: [], utxoCount: 0, unknownUtxoCount: false };
+    }
+    const addr = record.lockupAddress;
+    const hasUtxoHook = Boolean(addr && typeof this.ctx.fetchAddressUtxos === "function");
+    let utxos: EsploraAddressUtxo[] | null = null;
+    if (hasUtxoHook) {
+      try {
+        utxos = await this.ctx.fetchAddressUtxos!(addr!);
+      } catch {
+        utxos = null;
+      }
+    }
+    const txids: string[] = [];
+    const seen = new Set<string>();
+    const pushTxid = (id: unknown): void => {
+      if (
+        typeof id === "string" &&
+        id.length > 0 &&
+        !seen.has(id) &&
+        txids.length < BoltzConvert.MAX_LOCKUP_UTXO_CANDIDATES
+      ) {
+        seen.add(id);
+        txids.push(id);
+      }
+    };
+    if (Array.isArray(utxos)) {
+      // Only prefer record.lockupTxid if it is STILL unspent in the live UTXO set.
+      if (record.lockupTxid && utxos.some((u) => u?.txid === record.lockupTxid)) {
+        pushTxid(record.lockupTxid);
+      }
+      for (const u of utxos) pushTxid(u?.txid);
+    } else if (record.lockupTxid) {
+      // Esplora /utxo unavailable — fall back to the saved broadcast txid.
+      pushTxid(record.lockupTxid);
+    }
+    const hexes: string[] = [];
+    for (const txid of txids) {
+      const hexStr = await this.ctx.fetchRawTxHex(txid);
+      if (hexStr) hexes.push(hexStr);
+    }
+    // If Esplora /utxo was wired and returned null (outage), propagate
+    // unknownUtxoCount: true / utxoCount: null so runRefund forces
+    // hasRemainingUtxos = true and NEVER deletes refundPrivateKeyHex on an
+    // unverified UTXO set.
+    if (hasUtxoHook && !Array.isArray(utxos)) {
+      return { hexes, utxoCount: null, unknownUtxoCount: true };
+    }
+    const utxoCount = Array.isArray(utxos) ? utxos.length : hexes.length;
+    return { hexes, utxoCount, unknownUtxoCount: false };
+  }
+
+  /**
+   * Verify on-chain (via Esplora) that a lockup address holds NO unspent UTXOs
+   * before deleting a persisted swap record holding `refundPrivateKeyHex`
+   * (frontend 7369b40 parity). A hostile or buggy provider spoofing
+   * "completed"/"refunded" while L-BTC is still locked must NEVER cause us to
+   * delete the sole refund key. Returns true when Esplora is not wired (unit
+   * tests without Esplora hooks) or when Esplora confirms 0 UTXOs.
+   */
+  private async canSafelyDeleteLockupRecord(lockupAddress?: string): Promise<boolean> {
+    if (!lockupAddress || typeof this.ctx.fetchAddressUtxos !== "function") return true;
+    try {
+      const utxos = await this.ctx.fetchAddressUtxos(lockupAddress);
+      return Array.isArray(utxos) && utxos.length === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * True when the wallet's Esplora chain proves the timelock has passed AND
+   * unspent L-BTC still sits at `lockupAddress` (offline-provider safety net).
+   */
+  private async hasExpiredUnspentLockup(
+    timeoutBlockHeight: number,
+    lockupAddress?: string
+  ): Promise<boolean> {
+    if (
+      !lockupAddress ||
+      !Number.isFinite(timeoutBlockHeight) ||
+      timeoutBlockHeight <= 0 ||
+      typeof this.ctx.getChainTipHeight !== "function" ||
+      typeof this.ctx.fetchAddressUtxos !== "function"
+    ) {
+      return false;
+    }
+    try {
+      const tip = await this.ctx.getChainTipHeight();
+      if (tip === null || !Number.isFinite(tip) || tip < timeoutBlockHeight) return false;
+      const utxos = await this.ctx.fetchAddressUtxos(lockupAddress);
+      return Array.isArray(utxos) && utxos.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   /** The REST/WS client bound to `provider` (an injected client overrides all). */
   private clientFor(provider: SwapProvider): BoltzClient {
     if (this.deps.client) return this.deps.client;
@@ -394,7 +536,7 @@ export class BoltzConvert {
           {
             getSubmarinePairHash: () => client.getSubmarinePairHash(),
             createSubmarineSwap: (sp) => client.createSubmarineSwap(sp),
-            getChainHeight: () => client.getChainHeight("L-BTC"),
+            getChainHeight: () => this.getChainHeightWithFallback(p),
             ...(this.deps.genRefundKeypair ? { genRefundKeypair: this.deps.genRefundKeypair } : {}),
             ...(this.deps.verifyLockup ? { verifyLockup: this.deps.verifyLockup } : {}),
             ...(this.deps.maxTimeoutBlocks !== undefined
@@ -462,7 +604,12 @@ export class BoltzConvert {
       (r as StoredSubmarineSwap).state = "locked_up";
     });
 
-    const completion = this.watchSubmarine(record.swapId, prepared.timeoutBlockHeight, provider);
+    const completion = this.watchSubmarine(
+      record.swapId,
+      prepared.timeoutBlockHeight,
+      provider,
+      prepared.lockupAddress
+    );
     // Never surface an unhandled rejection if the caller ignores `completion`.
     completion.catch(() => {});
 
@@ -480,7 +627,8 @@ export class BoltzConvert {
   private watchSubmarine(
     swapId: string,
     timeoutBlockHeight: number,
-    provider: SwapProvider
+    provider: SwapProvider,
+    lockupAddress?: string
   ): Promise<SubmarineOutcome> {
     return new Promise<SubmarineOutcome>((resolve) => {
       let settled = false;
@@ -497,25 +645,39 @@ export class BoltzConvert {
         resolve(outcome);
       };
 
+      const triggerRefund = (): void => {
+        if (refunding || settled) return;
+        refunding = true;
+        void this.refundOne(swapId, timeoutBlockHeight)
+          .then((r) => {
+            if (r.refunded) finish({ swapId, status: "refunded", refundTxId: r.refundTxId });
+            else if (r.parked) finish({ swapId, status: "failed", unrecoverable: true });
+            else finish({ swapId, status: "refund_pending" });
+          })
+          .catch(() => {
+            refunding = false; // allow a later status to retry
+          });
+      };
+
       const onRaw = (raw: string): void => {
+        if (settled) return;
         const bucket = mapSubmarineStatus(raw);
-        if (bucket === "completed") {
-          void this.ctx.store.remove(swapId).catch(() => {});
-          finish({ swapId, status: "paid" });
-        } else if (bucket === "refunded") {
-          void this.ctx.store.remove(swapId).catch(() => {});
-          finish({ swapId, status: "refunded" });
-        } else if (bucket === "refund" && !refunding) {
-          refunding = true;
-          void this.refundOne(swapId, timeoutBlockHeight)
-            .then((r) => {
-              if (r.refunded) finish({ swapId, status: "refunded", refundTxId: r.refundTxId });
-              else if (r.parked) finish({ swapId, status: "failed", unrecoverable: true });
-              else finish({ swapId, status: "refund_pending" });
+        if (bucket === "completed" || bucket === "refunded") {
+          // Defer watch cleanup & key deletion until Esplora confirms the
+          // lockup UTXO is actually spent (frontend 7369b40 parity). A hostile
+          // provider spoofing completed/refunded while L-BTC is still unspent
+          // must never delete refundPrivateKeyHex or suppress timeout recovery.
+          void this.canSafelyDeleteLockupRecord(lockupAddress)
+            .then((safe) => {
+              if (!safe || settled) return;
+              void this.ctx.store.remove(swapId).catch(() => {});
+              finish({ swapId, status: bucket === "completed" ? "paid" : "refunded" });
             })
             .catch(() => {
-              refunding = false; // allow a later status to retry
+              // keep watch active so timeout recovery can still fire
             });
+        } else if (bucket === "refund") {
+          triggerRefund();
         }
       };
 
@@ -527,13 +689,24 @@ export class BoltzConvert {
           error: String((err as Error)?.message ?? err)
         });
         finish({ swapId, status: "failed" });
+        return;
+      }
+
+      // Offline-provider safety net: if the timelock already expired with
+      // unspent L-BTC still sitting at lockupAddress, drive the trustless
+      // refund even if the provider WS is silent or permanently offline.
+      if (!settled) {
+        void this.hasExpiredUnspentLockup(timeoutBlockHeight, lockupAddress).then((expired) => {
+          if (expired && !settled && !refunding) triggerRefund();
+        });
       }
     });
   }
 
   /**
-   * Refund one submarine lockup. On success marks the record refunded (removed);
-   * on RefundPendingError (timeout not reached) marks refund_pending so resume
+   * Refund one submarine lockup. On success marks the record refunded (removed
+   * only when no remaining UTXOs sit at the lockup address); on
+   * RefundPendingError (timeout not reached) marks refund_pending so resume
    * retries. Returns whether the on-chain refund actually broadcast.
    */
   private async refundOne(
@@ -553,7 +726,13 @@ export class BoltzConvert {
     const refundDeps: RefundDeps = {
       provider,
       getRefundAddress: () => this.ctx.getReceiveAddress(),
-      getBlockHeight: () => this.clientFor(provider).getChainHeight("L-BTC")
+      getBlockHeight: () => this.getChainHeightWithFallback(provider),
+      ...(typeof this.ctx.fetchRawTxHex === "function"
+        ? { getLockupTxHexes: (rec) => this.fetchLockupCandidatesFromEsplora(rec) }
+        : {}),
+      ...(typeof this.ctx.broadcastRawTxHex === "function"
+        ? { broadcastFallback: (txHex) => this.ctx.broadcastRawTxHex!(txHex) }
+        : {})
     };
     try {
       const res = await refundFn(
@@ -564,12 +743,25 @@ export class BoltzConvert {
           ...(stored.blindingKey !== undefined ? { blindingKey: stored.blindingKey } : {}),
           timeoutBlockHeight: stored.timeoutBlockHeight,
           refundPrivateKeyHex: stored.refundPrivateKeyHex,
-          refundPublicKeyHex: stored.refundPublicKeyHex
+          refundPublicKeyHex: stored.refundPublicKeyHex,
+          lockupAddress: stored.lockupAddress,
+          ...(stored.lockupTxid !== undefined ? { lockupTxid: stored.lockupTxid } : {}),
+          expectedAmountSats: stored.expectedAmountSats
         },
         refundDeps
       );
-      await this.ctx.store.remove(swapId).catch(() => {});
-      return { refunded: true, refundTxId: res.refundTxId };
+      if (!res.hasRemainingUtxos) {
+        await this.ctx.store.remove(swapId).catch(() => {});
+        return { refunded: true, refundTxId: res.refundTxId };
+      }
+      // Partial sweep (dust decoy) or unverified/remaining UTXOs at
+      // lockupAddress: NEVER mark fully refunded or delete refundPrivateKeyHex.
+      await this.ctx.store
+        .patch(swapId, (r) => {
+          (r as StoredSubmarineSwap).state = "refund_pending";
+        })
+        .catch(() => {});
+      return { refunded: false, refundTxId: res.refundTxId };
     } catch (err) {
       if ((err as { refundPending?: boolean }).refundPending) {
         await this.ctx.store
@@ -605,6 +797,7 @@ export class BoltzConvert {
     // of creating a swap the backend will not honour.
     await assertStablecoinProviderLive();
     const prepared = await prepareStablecoinRoute(params, {
+      getChainHeight: () => this.getChainHeightWithFallback(STABLECOIN_PROVIDER),
       ...(this.deps.stablecoin?.prepare ?? {})
     });
 
@@ -828,7 +1021,10 @@ export class BoltzConvert {
     // (chainSwapNeverLocked); on ANY ambiguity/transient error the record is kept
     // and the refund proceeds below — never drop a record that might still guard
     // locked funds. Port of depix-frontend/wallet/swap-ui.js:2272-2273.
-    if (await chainSwapNeverLocked(record.swapId, this.deps.stablecoin?.getChainSwapTransactions)) {
+    if (
+      (await chainSwapNeverLocked(record.swapId, this.deps.stablecoin?.getChainSwapTransactions)) &&
+      (await this.canSafelyDeleteLockupRecord(record.lockupAddress))
+    ) {
       await this.ctx.store.remove(record.swapId).catch(() => {});
       this.logger.info("boltz stablecoin swap never locked any L-BTC — dropping orphan record", {
         swapId: record.swapId
@@ -845,7 +1041,13 @@ export class BoltzConvert {
     const refundDeps: ChainRefundDeps = {
       provider,
       getRefundAddress: () => this.ctx.getReceiveAddress(),
-      getBlockHeight: () => this.clientFor(provider).getChainHeight("L-BTC")
+      getBlockHeight: () => this.getChainHeightWithFallback(provider),
+      ...(typeof this.ctx.fetchRawTxHex === "function"
+        ? { getLockupTxHexes: (rec) => this.fetchLockupCandidatesFromEsplora(rec) }
+        : {}),
+      ...(typeof this.ctx.broadcastRawTxHex === "function"
+        ? { broadcastFallback: (txHex) => this.ctx.broadcastRawTxHex!(txHex) }
+        : {})
     };
     try {
       const res = await refundFn(
@@ -856,12 +1058,26 @@ export class BoltzConvert {
           ...(record.blindingKey !== undefined ? { blindingKey: record.blindingKey } : {}),
           timeoutBlockHeight: record.timeoutBlockHeight,
           refundPrivateKeyHex: record.refundPrivateKeyHex,
-          refundPublicKeyHex: record.refundPublicKeyHex
+          refundPublicKeyHex: record.refundPublicKeyHex,
+          lockupAddress: record.lockupAddress,
+          ...(record.lockupTxid !== undefined ? { lockupTxid: record.lockupTxid } : {}),
+          lockAmountSats: record.lockAmountSats
         },
         refundDeps
       );
-      await this.ctx.store.remove(record.swapId).catch(() => {});
-      return { refunded: true, refundTxId: res.refundTxId };
+      if (!res.hasRemainingUtxos) {
+        await this.ctx.store.remove(record.swapId).catch(() => {});
+        return { refunded: true, refundTxId: res.refundTxId };
+      }
+      // Partial sweep or unverified/remaining UTXOs at lockupAddress: keep the
+      // record (and refundPrivateKeyHex) in refund_pending for the next pass.
+      await this.ctx.store
+        .patch(record.swapId, (r) => {
+          (r as StoredStablecoinSwap).state = "refund_pending";
+          (r as StoredStablecoinSwap).outcome = "refund";
+        })
+        .catch(() => {});
+      return { refunded: false, refundTxId: res.refundTxId };
     } catch (err) {
       if ((err as { refundPending?: boolean }).refundPending) {
         await this.ctx.store
@@ -941,6 +1157,12 @@ export class BoltzConvert {
         }
       },
       onInvoice: (invoice, record) => resolveInvoice({ invoice, record }),
+      ...(typeof this.ctx.fetchRawTxHex === "function" && typeof this.ctx.fetchAddressUtxos === "function"
+        ? { getLockupTxHexes: (rec) => this.fetchLockupCandidatesFromEsplora(rec) }
+        : {}),
+      ...(typeof this.ctx.broadcastRawTxHex === "function"
+        ? { broadcastFallback: (txHex) => this.ctx.broadcastRawTxHex!(txHex) }
+        : {}),
       ...(this.deps.reverseClaim ? { claim: this.deps.reverseClaim } : {}),
       ...(this.deps.reverseBroadcast ? { broadcast: this.deps.reverseBroadcast } : {}),
       ...(this.deps.reverseGetLockupTx ? { getLockupTx: this.deps.reverseGetLockupTx } : {}),
@@ -948,11 +1170,7 @@ export class BoltzConvert {
     };
 
     const completion = receiveViaLightning({ amountSats: params.amountSats, pairHash }, reverseDeps).then(
-      (outcome) => {
-        // Terminal — mark the stored record and drop it.
-        void this.ctx.store.remove(outcome.swapId).catch(() => {});
-        return outcome;
-      }
+      (outcome) => this.cleanupReverseOutcome(outcome)
     );
     // Only a failure BEFORE the invoice existed can blame swap CREATION, and
     // only that one reaches the caller: `invoiceReady` is already resolved
@@ -964,6 +1182,23 @@ export class BoltzConvert {
 
     const { invoice, record } = await invoiceReady;
     return { swapId: record.swapId, invoice, lockupAddress: record.lockupAddress, amountSats: params.amountSats, completion };
+  }
+
+  /**
+   * Drop a reverse swap record (which holds preimageHex + claimPrivateKeyHex)
+   * ONLY when we actually broadcast a claim tx OR Esplora confirms 0 unspent
+   * UTXOs at lockupAddress. A hostile provider pushing "failed" or "settled"
+   * while L-BTC is still locked on-chain must never delete our claim secrets.
+   */
+  private async cleanupReverseOutcome(outcome: ReverseOutcome): Promise<ReverseOutcome> {
+    const hasClaimTx = Boolean(outcome.record?.claimTxId);
+    const safeToDelete =
+      (outcome.phase === REVERSE_PHASE.COMPLETED && hasClaimTx) ||
+      (await this.canSafelyDeleteLockupRecord(outcome.record?.lockupAddress));
+    if (safeToDelete) {
+      await this.ctx.store.remove(outcome.swapId).catch(() => {});
+    }
+    return outcome;
   }
 
   /**
@@ -1044,7 +1279,8 @@ export class BoltzConvert {
 
   private async resumeSubmarine(record: StoredSubmarineSwap, summary: BoltzResumeSummary): Promise<void> {
     if (record.state === "unrecoverable") return; // already parked + warned once
-    // Reconcile with Boltz to decide claim (paid) vs refund vs still-pending.
+    // Reconcile with the swap's originating provider to decide paid vs refund
+    // vs still-pending.
     const provider = getProviderById(record.providerId);
     let bucket: ReturnType<typeof mapSubmarineStatus>;
     try {
@@ -1054,14 +1290,30 @@ export class BoltzConvert {
       bucket = null;
     }
 
-    if (bucket === "completed") {
-      await this.ctx.store.remove(record.swapId).catch(() => {});
-      summary.removed++;
-      return;
-    }
-    if (bucket === "refunded") {
-      await this.ctx.store.remove(record.swapId).catch(() => {});
-      summary.removed++;
+    if (bucket === "completed" || bucket === "refunded") {
+      // Verify on-chain via Esplora that the lockup is actually spent BEFORE
+      // deleting refundPrivateKeyHex (7369b40 parity).
+      if (await this.canSafelyDeleteLockupRecord(record.lockupAddress)) {
+        await this.ctx.store.remove(record.swapId).catch(() => {});
+        summary.removed++;
+        return;
+      }
+      // Coins are still unspent on-chain despite the provider's claim: if the
+      // timelock has passed, sweep trustlessly; otherwise keep watching.
+      if (await this.hasExpiredUnspentLockup(record.timeoutBlockHeight, record.lockupAddress)) {
+        const r = await this.refundOne(record.swapId, record.timeoutBlockHeight);
+        if (r.refunded) summary.submarineRefunded++;
+        else if (!r.parked) summary.submarineResumed++;
+        return;
+      }
+      const completion = this.watchSubmarine(
+        record.swapId,
+        record.timeoutBlockHeight,
+        provider,
+        record.lockupAddress
+      );
+      completion.catch(() => {});
+      summary.submarineResumed++;
       return;
     }
     if (bucket === "refund" || record.state === "refund_pending") {
@@ -1070,8 +1322,23 @@ export class BoltzConvert {
       else if (!r.parked) summary.submarineResumed++; // refund_pending — will retry next resume
       return;
     }
+    // Trustless timeout safety net: whether the originating backend is
+    // unreachable (e.g. retired Boltz 401 or Coinos 404) OR online and stuck,
+    // if the on-chain timelock has passed with unspent L-BTC at lockupAddress,
+    // refund trustlessly via Esplora immediately.
+    if (await this.hasExpiredUnspentLockup(record.timeoutBlockHeight, record.lockupAddress)) {
+      const r = await this.refundOne(record.swapId, record.timeoutBlockHeight);
+      if (r.refunded) summary.submarineRefunded++;
+      else if (!r.parked) summary.submarineResumed++;
+      return;
+    }
     // Still in flight — re-attach the watch (best-effort, background).
-    const completion = this.watchSubmarine(record.swapId, record.timeoutBlockHeight, provider);
+    const completion = this.watchSubmarine(
+      record.swapId,
+      record.timeoutBlockHeight,
+      provider,
+      record.lockupAddress
+    );
     completion.catch(() => {});
     summary.submarineResumed++;
   }
@@ -1090,14 +1357,19 @@ export class BoltzConvert {
           })
           .catch(() => {});
       },
+      ...(typeof this.ctx.fetchRawTxHex === "function" && typeof this.ctx.fetchAddressUtxos === "function"
+        ? { getLockupTxHexes: (rec) => this.fetchLockupCandidatesFromEsplora(rec) }
+        : {}),
+      ...(typeof this.ctx.broadcastRawTxHex === "function"
+        ? { broadcastFallback: (txHex) => this.ctx.broadcastRawTxHex!(txHex) }
+        : {}),
       ...(this.deps.reverseClaim ? { claim: this.deps.reverseClaim } : {}),
       ...(this.deps.reverseBroadcast ? { broadcast: this.deps.reverseBroadcast } : {}),
       ...(this.deps.reverseGetLockupTx ? { getLockupTx: this.deps.reverseGetLockupTx } : {})
     };
-    const completion = resumeReverseSwap(record, reverseDeps).then((outcome) => {
-      void this.ctx.store.remove(outcome.swapId).catch(() => {});
-      return outcome;
-    });
+    const completion = resumeReverseSwap(record, reverseDeps).then((outcome) =>
+      this.cleanupReverseOutcome(outcome)
+    );
     completion.catch((err) =>
       this.logger.error("reverse swap resume failed", {
         swapId: record.swapId,
@@ -1121,8 +1393,22 @@ export class BoltzConvert {
     }
 
     if (bucket === "done") {
-      await this.ctx.store.remove(record.swapId).catch(() => {});
-      summary.removed++;
+      if (await this.canSafelyDeleteLockupRecord(record.lockupAddress)) {
+        await this.ctx.store.remove(record.swapId).catch(() => {});
+        summary.removed++;
+        return;
+      }
+      if (await this.hasExpiredUnspentLockup(record.timeoutBlockHeight, record.lockupAddress)) {
+        const r = await this.refundStablecoin(record);
+        if (r.dropped) summary.removed++;
+        else if (r.refunded) summary.stablecoinRefunded++;
+        else if (!r.parked) summary.stablecoinResumed++;
+        return;
+      }
+      // Lockup still unspent (or Esplora unreachable) and timelock has not
+      // expired yet: keep the record intact and never fall through to
+      // executeStablecoin().
+      summary.stablecoinResumed++;
       return;
     }
     if (record.outcome === "refund" || bucket === "refund" || record.state === "refund_pending") {
@@ -1130,6 +1416,17 @@ export class BoltzConvert {
       if (r.dropped) summary.removed++; // never-locked orphan — dropped, not refunded
       else if (r.refunded) summary.stablecoinRefunded++;
       else if (!r.parked) summary.stablecoinResumed++; // refund_pending — will retry next resume
+      return;
+    }
+    // Trustless timeout safety net: if the on-chain timelock has passed with
+    // unspent L-BTC at lockupAddress — whether Boltz is unreachable OR online
+    // and stuck in pending/resume — drive the trustless refund via Esplora
+    // before falling into executeStablecoin (6584dfa parity).
+    if (await this.hasExpiredUnspentLockup(record.timeoutBlockHeight, record.lockupAddress)) {
+      const r = await this.refundStablecoin(record);
+      if (r.dropped) summary.removed++;
+      else if (r.refunded) summary.stablecoinRefunded++;
+      else if (!r.parked) summary.stablecoinResumed++;
       return;
     }
     if (bucket === "resume" || record.state === "locked_up") {

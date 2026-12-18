@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ApiClient } from "../src/apiClient.js";
 import { getAccount } from "../src/tools/account.js";
 import { getDepositStatus, getWithdrawalStatus } from "../src/tools/payStatus.js";
+import { getVaultStatus } from "../src/tools/vault.js";
 import * as s from "../src/schemas.js";
 import { makeFetch, errorEnvelope, type MockResponseSpec } from "./helpers/mockFetch.js";
 
@@ -136,5 +137,108 @@ describe("get_withdrawal_status (spec §4.5)", () => {
     const out = await getWithdrawalStatus(client, { withdrawal_id: "wd_2" });
     expect(out.terminal).toBe(true);
     expect(out.liquid_txid).toBe("ab".repeat(32));
+  });
+});
+
+describe("get_vault_status (OpenAPI 0.54.0 additive fields)", () => {
+  it("passes through policy_version, cap.pinned, instant, progress, merchant_tools and kyc when present", async () => {
+    const { client } = makeClient([
+      {
+        status: 200,
+        json: {
+          vault_active: true,
+          policy_version: "2026-07-30.1",
+          vault_window_hours: 24,
+          level: { current: 1, max: 4, eligible: 1, pinned: false, frozen_until: null },
+          cap: {
+            enforced: true,
+            cents: 500000,
+            used_cents: 100000,
+            available_cents: 400000,
+            window_days: 30,
+            resets_at: "2026-08-30T00:00:00.000Z",
+            pinned: true,
+            first_deposit_pending: false,
+          },
+          instant: {
+            enabled: true,
+            max_per_tx_cents: 50000,
+            cap_cents: 100000,
+            used_cents: 0,
+            window_days: 7,
+            graduation_completed: false,
+            deposits_settled: 1,
+            deposits_required: 3,
+            identity_ok: true,
+            graduation_hold_hours: 24,
+            graduation_per_tx_cents: 50000,
+            graduation_first_max_cents: 20000,
+          },
+          progress: {
+            account_age_days: 10,
+            matured_volume_cents: 100000,
+            next_level: {
+              level: 2,
+              cap_cents: 2000000,
+              window_hours: 12,
+              min_age_days: 30,
+              min_volume_cents: 500000,
+              current_age_days: 10,
+              current_volume_cents: 100000,
+              missing_age_days: 20,
+              missing_volume_cents: 400000,
+            },
+          },
+          merchant_tools: { verified: true },
+          kyc: {
+            available: true,
+            mode: "video",
+            booking_url: null,
+            target_level: 3,
+            eligible: true,
+            status: "not_started",
+            ineligible_reason: null,
+          },
+        },
+      },
+    ]);
+    const out = await getVaultStatus(client);
+    expect(out.policy_version).toBe("2026-07-30.1");
+    expect((out.cap as Record<string, unknown>).pinned).toBe(true);
+    expect((out.instant as Record<string, unknown>).deposits_required).toBe(3);
+    expect((out.progress as Record<string, unknown>).account_age_days).toBe(10);
+    expect((out.merchant_tools as Record<string, unknown>).verified).toBe(true);
+    expect((out.kyc as Record<string, unknown>).mode).toBe("video");
+    expect(z.object(s.getVaultStatusOutput).safeParse(out).success).toBe(true);
+  });
+
+  it("omits additive 0.54.0 fields when absent on older backend responses", async () => {
+    const { client } = makeClient([
+      {
+        status: 200,
+        json: {
+          vault_active: false,
+          vault_window_hours: 0,
+          level: { current: 0, max: 4, eligible: 0, pinned: false, frozen_until: null },
+          cap: {
+            enforced: false,
+            cents: 0,
+            used_cents: 0,
+            available_cents: 0,
+            window_days: 30,
+            resets_at: null,
+            first_deposit_pending: false,
+          },
+        },
+      },
+    ]);
+    const out = await getVaultStatus(client);
+    expect(out).not.toHaveProperty("policy_version");
+    expect(out).not.toHaveProperty("instant");
+    expect(out).not.toHaveProperty("progress");
+    expect(out).not.toHaveProperty("merchant_tools");
+    expect(out).not.toHaveProperty("kyc");
+    expect(out.cap).not.toHaveProperty("pinned");
+    expect(z.object(s.getVaultStatusOutput).safeParse(out).success).toBe(true);
   });
 });
