@@ -743,8 +743,15 @@ async function prepareStablecoinRouteOnBoltz(
     );
   }
 
-  // Guard 2: sane-bound the refund timeout against live L-BTC height (best-effort).
+  // Guard 2: sane-bound the refund timeout against CLTV block-height rules
+  // (< 500_000_000 unconditionally) and live L-BTC height (best-effort).
   const timeoutBlockHeight = Number(ld.timeoutBlockHeight);
+  if (!Number.isInteger(timeoutBlockHeight) || timeoutBlockHeight <= 0 || timeoutBlockHeight >= 500_000_000) {
+    throw new ConversionError(
+      "TIMEOUT_OUT_OF_BOUNDS",
+      `Boltz route refund timeout ${String(ld.timeoutBlockHeight)} is not a valid block height (< 500000000) — cancelled before locking funds`
+    );
+  }
   let chainHeight: number | null = null;
   if (deps.getChainHeight) {
     try {
@@ -757,12 +764,11 @@ async function prepareStablecoinRouteOnBoltz(
   if (
     chainHeight !== null &&
     Number.isFinite(chainHeight) &&
-    Number.isFinite(timeoutBlockHeight) &&
     (timeoutBlockHeight <= chainHeight || timeoutBlockHeight > chainHeight + maxBound)
   ) {
     throw new ConversionError(
       "TIMEOUT_OUT_OF_BOUNDS",
-      `Boltz route refund timeout ${timeoutBlockHeight} is outside the safe window (height ${chainHeight}) — cancelled before locking funds`
+      `Boltz route refund timeout ${String(ld.timeoutBlockHeight)} is outside the safe window (height ${chainHeight}) — cancelled before locking funds`
     );
   }
 

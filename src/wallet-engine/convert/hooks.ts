@@ -43,6 +43,17 @@ export interface ConvertWalletHooks {
   runExclusive<T>(fn: () => Promise<T>): Promise<T>;
   /** Broadcast a finalized PSET through the provider chain (§2.6). */
   broadcast(finalized: Pset): Promise<string>;
+  /**
+   * Ensure the wallet's UTXO view reflects any earlier broadcasts made by this
+   * session before building a new transaction (frontend ae73452 parity).
+   * Optional so unit tests with minimal hooks need not supply it.
+   */
+  ensureFreshView?(): Promise<void>;
+  /**
+   * Record outpoints (`txid:vout`, lowercase) spent by a counterparty-broadcast
+   * transaction (e.g. SideSwap taker_sign) so the next send refreshes first.
+   */
+  noteSpentOutpoints?(outpoints: readonly string[]): void;
   /** Throws WALLET_NOT_FOUND if the wallet was closed. */
   assertOpen(): void;
   now(): number;

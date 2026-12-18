@@ -131,6 +131,34 @@ describe("mapApiError: actionable messages per code (spec §4.6)", () => {
     expect(e.message).toContain("teapot_error");
   });
 
+  it("maps all 16 newer backend ERROR_CATALOG codes to dedicated actionable messages", () => {
+    const codes = [
+      "account_deleted",
+      "product_has_active_checkout",
+      "first_withdraw_tax_number_mismatch",
+      "verification_required",
+      "verification_requirements_not_met",
+      "verification_tax_number_in_use",
+      "verification_unavailable",
+      "charge_already_paid",
+      "charge_payment_in_progress",
+      "charge_payment_pending",
+      "ticket_closed",
+      "ticket_open",
+      "already_rated",
+      "account_suspended",
+      "domain_required",
+      "graduation_pending",
+    ] as const;
+    for (const code of codes) {
+      const e = mapApiError(409, errorEnvelope(code) as never);
+      expect(e.code).toBe(code);
+      expect(e.message, `${code} fell through to generic fallback`).not.toContain(`DePix App API error (${code})`);
+    }
+    const deleted = mapApiError(403, errorEnvelope("account_deleted") as never);
+    expect(deleted.data.next_action).toMatchObject({ kind: "human_step" });
+  });
+
   it("validation_error falls back to legacy response.errors[0].field when details.field is absent", () => {
     const e = mapApiError(400, errorEnvelope("validation_error", {
       errors: [{ field: "payer_tax_number", message: "Obrigatório." }],

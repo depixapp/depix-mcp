@@ -32,6 +32,7 @@ const MAPPED_CODES = [
   "registration_blocked",
   "account_blocked",
   "account_suspended",
+  "account_deleted",
   "agents_disabled",
   "rate_limited",
   "operator_register_cap_exceeded",

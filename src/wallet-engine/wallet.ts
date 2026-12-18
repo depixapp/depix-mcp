@@ -86,6 +86,7 @@ import { UpdateStore } from "./store/update-store.js";
 import { SyncEngine, type EsploraClientLike, type EsploraProvider } from "./sync/sync.js";
 import { ConvertNamespace, type ConvertNamespaceOptions } from "./convert/namespace.js";
 import type { ConvertWalletHooks } from "./convert/hooks.js";
+import { outpointKey, readPsetInputOutpoints } from "./convert/sideswap.js";
 import {
   intentDepsFromNamespace,
   makeAdvancedNamespace,
@@ -144,6 +145,8 @@ export interface WalletSyncOptions {
   worker?: boolean;
   /** Advanced/testing: inject fake Esplora clients (broadcast seam). */
   clientFactory?: (provider: EsploraProvider) => EsploraClientLike;
+  /** Advanced/testing: inject fetch for raw Esplora REST calls (tip/utxo/tx). */
+  fetchImpl?: typeof fetch;
   /**
    * Incremental-sync timeout (ms). Default 60_000 (~1 min). Raise it for a
    * heavily-used wallet or a slow provider — a warm sync legitimately runs up to
@@ -155,6 +158,14 @@ export interface WalletSyncOptions {
    * `sync({ rescan: true })` or a first cold scan can take several minutes.
    */
   coldStartTimeoutMs?: number;
+  /**
+   * Bounded budget (ms) to wait for a post-broadcast sync to reflect our own
+   * spent inputs before building the next outgoing transaction (ae73452
+   * parity). Default 15_000.
+   */
+  freshViewMaxWaitMs?: number;
+  /** Poll interval (ms) between retries inside the fresh-view wait. Default 1_500. */
+  freshViewRetryMs?: number;
 }
 
 /** Per-call options of wallet.sync() (PR-D). */
@@ -810,6 +821,17 @@ export class DepixWallet {
   // guards the whole plan-driving sweep. Defense-in-depth with the per-leg
   // atomic claim in ConversionPlanStore.claimLeg().
   private readonly recoveryMutex = new Mutex();
+  // Consecutive-send UTXO freshness (frontend ae73452 parity): tracks outpoints
+  // (`txid:vout`) spent by accepted broadcasts in this session so an immediate
+  // next send/withdraw/swap refreshes the wollet view before building instead
+  // of re-spending the same coin into `bad-txns-inputs-missingorspent`.
+  private readonly pendingSpentOutpoints = new Map<string, number>();
+  private lastBuiltWithdrawOutpoints: string[] = [];
+  private readonly freshViewMaxWaitMs: number;
+  private readonly freshViewRetryMs: number;
+  private static readonly DEFAULT_FRESH_VIEW_MAX_WAIT_MS = 15_000;
+  private static readonly DEFAULT_FRESH_VIEW_RETRY_MS = 1_500;
+  private static readonly PENDING_SPEND_MAX_AGE_MS = 10 * 60_000;
 
   private constructor(parts: WalletParts) {
     this.dataDir = parts.dataDir;
@@ -818,6 +840,8 @@ export class DepixWallet {
     this.lock = parts.lock;
     this.passphrase = parts.passphrase;
     this.logger = createLogger();
+    this.freshViewMaxWaitMs = parts.sync?.freshViewMaxWaitMs ?? DepixWallet.DEFAULT_FRESH_VIEW_MAX_WAIT_MS;
+    this.freshViewRetryMs = parts.sync?.freshViewRetryMs ?? DepixWallet.DEFAULT_FRESH_VIEW_RETRY_MS;
     this.updateStore = new UpdateStore(parts.dataDir);
     this.valuator = new BrlValuator(parts.quotes ?? new QuotesClient({ apiBase: resolveQuotesApiBase() }));
     // Seed-bound anchor backed by wallet.json's authenticated envelope (§4.5).
@@ -850,6 +874,7 @@ export class DepixWallet {
       providers: parts.sync?.providers,
       worker: parts.sync?.worker,
       clientFactory: parts.sync?.clientFactory,
+      ...(parts.sync?.fetchImpl ? { fetchImpl: parts.sync.fetchImpl } : {}),
       ...(parts.sync?.syncTimeoutMs !== undefined ? { syncTimeoutMs: parts.sync.syncTimeoutMs } : {}),
       ...(parts.sync?.coldStartTimeoutMs !== undefined ? { coldStartTimeoutMs: parts.sync.coldStartTimeoutMs } : {}),
       logger: this.logger
@@ -905,7 +930,11 @@ export class DepixWallet {
               store: this.boltzSwapStore,
               logger: this.logger,
               lockupLbtc: (p) => this.lockupLbtc(p),
-              getReceiveAddress: () => this.getReceiveAddress()
+              getReceiveAddress: () => this.getReceiveAddress(),
+              getChainTipHeight: () => this.syncEngine.getChainTipHeight(),
+              fetchRawTxHex: (txid) => this.syncEngine.fetchRawTxHex(txid),
+              fetchAddressUtxos: (address) => this.syncEngine.fetchAddressUtxos(address),
+              broadcastRawTxHex: (txHex) => this.syncEngine.broadcastRawTxHex(txHex)
             },
             parts.boltz ?? {}
           )
@@ -945,7 +974,22 @@ export class DepixWallet {
         return this.guardrails.recordSpend(brlCents, kind);
       },
       runExclusive: (fn) => this.opMutex.runExclusive(fn),
-      broadcast: (finalized) => this.syncEngine.broadcast(finalized),
+      broadcast: async (finalized) => {
+        const spent = this.readOutpointsFromPset(finalized);
+        try {
+          const txid = await this.syncEngine.broadcast(finalized);
+          this.noteSpentOutpoints(spent);
+          return txid;
+        } catch (err) {
+          if (this.isUnansweredBroadcastError(err)) this.noteSpentOutpoints(spent);
+          throw err;
+        }
+      },
+      ensureFreshView: async () => {
+        const wollet = await this.ensureWollet();
+        await this.ensureFreshViewForBuild(wollet);
+      },
+      noteSpentOutpoints: (outpoints) => this.noteSpentOutpoints(outpoints),
       assertOpen: () => this.assertOpen(),
       now: () => Date.now()
     };
@@ -1288,6 +1332,7 @@ export class DepixWallet {
       this.wollet = null;
       this.wolletReady = false;
     }
+    this.pendingSpentOutpoints.clear();
     if (this.lock) {
       await this.lock.release();
       this.lock = null;
@@ -1523,7 +1568,9 @@ export class DepixWallet {
     this.assertOpen();
     if (options.rescan === true) return this.rescanFromZero();
     const wollet = await this.ensureWollet();
-    return this.syncEngine.sync(wollet);
+    const res = await this.syncEngine.sync(wollet);
+    this.prunePendingSpends(wollet);
+    return res;
   }
 
   /**
@@ -1561,6 +1608,7 @@ export class DepixWallet {
       const stale = this.wollet;
       this.wollet = fresh;
       this.wolletReady = true;
+      this.prunePendingSpends(fresh);
       if (stale) await this.freeWolletSafely(stale, "rescan-swap");
       return result;
     });
@@ -1643,6 +1691,7 @@ export class DepixWallet {
       });
 
       const wollet = await this.ensureWollet();
+      await this.ensureFreshViewForBuild(wollet);
       const network = mainnetNetwork();
       let builder = new TxBuilder(network);
       try {
@@ -1691,8 +1740,15 @@ export class DepixWallet {
       await this.guardrails.recordSpend(brlCents, "send");
 
       const finalized = wollet.finalize(signed);
-      const txid = await this.syncEngine.broadcast(finalized);
-      return { txid };
+      const spentOutpoints = this.readOutpointsFromPset(finalized);
+      try {
+        const txid = await this.syncEngine.broadcast(finalized);
+        this.noteSpentOutpoints(spentOutpoints);
+        return { txid };
+      } catch (err) {
+        if (this.isUnansweredBroadcastError(err)) this.noteSpentOutpoints(spentOutpoints);
+        throw err;
+      }
     });
   }
 
@@ -1838,6 +1894,7 @@ export class DepixWallet {
       });
 
       const wollet = await this.ensureWollet();
+      await this.ensureFreshViewForBuild(wollet);
       const network = mainnetNetwork();
       let builder = new TxBuilder(network);
       try {
@@ -1886,8 +1943,15 @@ export class DepixWallet {
       await this.guardrails.recordSpend(brlCents, "send-many");
 
       const finalized = wollet.finalize(signed);
-      const txid = await this.syncEngine.broadcast(finalized);
-      return { txid };
+      const spentOutpoints = this.readOutpointsFromPset(finalized);
+      try {
+        const txid = await this.syncEngine.broadcast(finalized);
+        this.noteSpentOutpoints(spentOutpoints);
+        return { txid };
+      } catch (err) {
+        if (this.isUnansweredBroadcastError(err)) this.noteSpentOutpoints(spentOutpoints);
+        throw err;
+      }
     });
   }
 
@@ -2000,6 +2064,7 @@ export class DepixWallet {
         });
 
         const wollet = await this.ensureWollet();
+        await this.ensureFreshViewForBuild(wollet);
         const network = mainnetNetwork();
         let builder = new TxBuilder(network);
         try {
@@ -2046,11 +2111,18 @@ export class DepixWallet {
         await this.guardrails.recordSpend(brlCents, spendKind);
 
         const finalized = wollet.finalize(signed);
+        const spentOutpoints = this.readOutpointsFromPset(finalized);
         // Crossing into the network stage — an error from here on may leave the
         // lockup live, so the caller must NOT roll back the refund material.
         broadcastAttempted = true;
-        const txid = await this.syncEngine.broadcast(finalized);
-        return { txid };
+        try {
+          const txid = await this.syncEngine.broadcast(finalized);
+          this.noteSpentOutpoints(spentOutpoints);
+          return { txid };
+        } catch (err) {
+          if (this.isUnansweredBroadcastError(err)) this.noteSpentOutpoints(spentOutpoints);
+          throw err;
+        }
       } catch (err) {
         if (!broadcastAttempted && err !== null && typeof err === "object") {
           try {
@@ -2241,7 +2313,17 @@ export class DepixWallet {
             continue;
           }
           // Re-broadcast the EXACT signed bytes — NEVER re-sign (§3.2.9).
-          await this.syncEngine.broadcastRawTx(record.signedTxHex);
+          const spentOutpoints =
+            Array.isArray(record.spentOutpoints) && record.spentOutpoints.length > 0
+              ? record.spentOutpoints
+              : readOutpointsFromRawLiquidTxHex(record.signedTxHex);
+          try {
+            await this.syncEngine.broadcastRawTx(record.signedTxHex);
+            this.noteSpentOutpoints(spentOutpoints);
+          } catch (err) {
+            if (this.isUnansweredBroadcastError(err)) this.noteSpentOutpoints(spentOutpoints);
+            throw err;
+          }
           summary.rebroadcast++;
           await this.pending.remove(record.idempotencyKey).catch(() => {});
         } else {
@@ -2644,9 +2726,24 @@ export class DepixWallet {
       return await this.opMutex.runExclusive(async () => {
         // Guardrail on the GROSS (§3.2.4) — BEFORE anything is built or signed.
         await this.guardrails.enforce({ kind: "withdraw", brlCents: norm.grossCents });
-        const signedTxHex = await this.buildSignPersistWithdraw(norm, idempotencyKey);
+        this.lastBuiltWithdrawOutpoints = [];
+        let signedTxHex: string;
+        let spentOutpoints: string[];
+        try {
+          signedTxHex = await this.buildSignPersistWithdraw(norm, idempotencyKey);
+          spentOutpoints = this.lastBuiltWithdrawOutpoints;
+        } finally {
+          this.lastBuiltWithdrawOutpoints = [];
+        }
         // Broadcast the SAME persisted bytes (identical path to resume).
-        const txid = await this.syncEngine.broadcastRawTx(signedTxHex);
+        let txid: string;
+        try {
+          txid = await this.syncEngine.broadcastRawTx(signedTxHex);
+          this.noteSpentOutpoints(spentOutpoints);
+        } catch (err) {
+          if (this.isUnansweredBroadcastError(err)) this.noteSpentOutpoints(spentOutpoints);
+          throw err;
+        }
         // Broadcast succeeded → tx is public; drop the record. A crash in the
         // broadcast→remove window leaves a "signed" record that resume simply
         // re-broadcasts (idempotent), never re-signs — so the anti-double-pay
@@ -2734,6 +2831,7 @@ export class DepixWallet {
     idempotencyKey: string
   ): Promise<string> {
     const wollet = await this.ensureWollet();
+    await this.ensureFreshViewForBuild(wollet);
     const network = mainnetNetwork();
     const netSats = centsToDepixSats(norm.netCents);
     const grossSats = centsToDepixSats(norm.grossCents);
@@ -2786,6 +2884,7 @@ export class DepixWallet {
     }
 
     const finalized = wollet.finalize(signed);
+    this.lastBuiltWithdrawOutpoints = this.readOutpointsFromPset(finalized);
     const tx = finalized.extractTx();
     const signedTxHex = tx.toString();
     const txid = tx.txid().toString();
@@ -2800,7 +2899,8 @@ export class DepixWallet {
     await this.requirePending().markSigned(idempotencyKey, {
       withdrawalId: norm.withdrawalId,
       signedTxHex,
-      txid
+      txid,
+      spentOutpoints: this.lastBuiltWithdrawOutpoints
     });
     return signedTxHex;
   }
@@ -2855,6 +2955,137 @@ export class DepixWallet {
     this.assertOpen();
     await this.seedStore.wipeSeed();
     await this.refreshFile();
+  }
+
+  // ─── consecutive-send UTXO freshness (frontend ae73452 parity) ────────────
+
+  private isUnansweredBroadcastError(err: unknown): boolean {
+    return err instanceof WalletError && err.code === "BROADCAST_FAILED" && err.details?.unanswered === true;
+  }
+
+  private readOutpointsFromPset(pset: InstanceType<typeof Pset>): string[] {
+    return readPsetInputOutpoints(pset as unknown as Parameters<typeof readPsetInputOutpoints>[0]) ?? [];
+  }
+
+  private noteSpentOutpoints(outpoints: readonly string[]): void {
+    const now = Date.now();
+    for (const op of outpoints) {
+      if (op) this.pendingSpentOutpoints.set(op.toLowerCase(), now);
+    }
+  }
+
+  private walletUnspentOutpoints(wollet: Wollet): Set<string> | null {
+    let utxos: ReturnType<Wollet["utxos"]>;
+    try {
+      utxos = wollet.utxos();
+    } catch {
+      return null;
+    }
+    const set = new Set<string>();
+    try {
+      for (const u of utxos) {
+        let op: ReturnType<typeof u.outpoint> | undefined;
+        let txid: ReturnType<ReturnType<typeof u.outpoint>["txid"]> | undefined;
+        try {
+          op = u.outpoint();
+          txid = op.txid();
+          set.add(outpointKey(txid.toString(), op.vout()));
+        } finally {
+          try {
+            txid?.free?.();
+          } catch {
+            // best effort
+          }
+          try {
+            op?.free?.();
+          } catch {
+            // best effort
+          }
+          try {
+            u?.free?.();
+          } catch {
+            // best effort
+          }
+        }
+      }
+      return set;
+    } catch {
+      return null;
+    }
+  }
+
+  private prunePendingSpends(wollet: Wollet): void {
+    if (this.pendingSpentOutpoints.size === 0) return;
+    const now = Date.now();
+    for (const [op, at] of this.pendingSpentOutpoints) {
+      if (now - at > DepixWallet.PENDING_SPEND_MAX_AGE_MS) {
+        this.pendingSpentOutpoints.delete(op);
+      }
+    }
+    if (this.pendingSpentOutpoints.size === 0) return;
+    const unspent = this.walletUnspentOutpoints(wollet);
+    if (unspent === null) {
+      // No UTXO view to check against — never block a build on it.
+      this.pendingSpentOutpoints.clear();
+      return;
+    }
+    for (const op of [...this.pendingSpentOutpoints.keys()]) {
+      if (!unspent.has(op)) this.pendingSpentOutpoints.delete(op);
+    }
+  }
+
+  /**
+   * Before building an outgoing tx, ensure any coins spent by earlier accepted
+   * broadcasts in this session have disappeared from `wollet.utxos()` (ae73452
+   * parity). Zero-cost when no unreflected spends exist; bounded by
+   * `freshViewMaxWaitMs` (default 15s) when syncing after a recent broadcast.
+   */
+  private async ensureFreshViewForBuild(wollet: Wollet): Promise<void> {
+    this.prunePendingSpends(wollet);
+    if (this.pendingSpentOutpoints.size === 0) return;
+
+    const deadline = Date.now() + this.freshViewMaxWaitMs;
+    while (this.pendingSpentOutpoints.size > 0) {
+      const budgetMs = deadline - Date.now();
+      if (budgetMs <= 0) break;
+      let syncTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const syncPromise = this.syncEngine.sync(wollet);
+        // Pin a no-op rejection handler so a late settle after timeout never
+        // surfaces as an unhandledRejection.
+        syncPromise.catch(() => {});
+        await Promise.race([
+          syncPromise,
+          new Promise<never>((_, reject) => {
+            syncTimer = setTimeout(() => reject(new Error("fresh view sync budget elapsed")), budgetMs);
+          })
+        ]);
+      } catch {
+        // best-effort; retry until budget expires
+      } finally {
+        if (syncTimer !== undefined) clearTimeout(syncTimer);
+      }
+      this.prunePendingSpends(wollet);
+      if (this.pendingSpentOutpoints.size === 0) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const sleepMs = Math.min(this.freshViewRetryMs, remaining);
+      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+    }
+
+    if (this.pendingSpentOutpoints.size > 0) {
+      throw new WalletError(
+        "BROADCAST_FAILED",
+        "Wallet balance is still updating after a previous send — wait a few seconds and retry so spent coins are not re-spent.",
+        {
+          details: {
+            reason: "inputs_spent",
+            detail: "pending_spend_unreflected",
+            retryable: true
+          }
+        }
+      );
+    }
   }
 
   // ─── internals ─────────────────────────────────────────────────────────
@@ -3035,4 +3266,65 @@ export class DepixWallet {
     }
     return this.wolletPromise;
   }
+}
+
+/**
+ * Best-effort extraction of input outpoints (`txid:vout`) from a consensus-
+ * serialized Elements/Liquid raw transaction hex (used by
+ * `resumePendingWithdrawals` for legacy signed records persisted before
+ * `spentOutpoints` was stored). Returns `[]` on any malformed input.
+ */
+function readOutpointsFromRawLiquidTxHex(txHex: string): string[] {
+  if (typeof txHex !== "string" || txHex.length < 14 || txHex.length % 2 !== 0) return [];
+  if (!/^[0-9a-f]+$/i.test(txHex)) return [];
+  const buf = Buffer.from(txHex, "hex");
+  let offset = 0;
+
+  const readVarInt = (): number | null => {
+    if (offset >= buf.length) return null;
+    const first = buf[offset++]!;
+    if (first < 0xfd) return first;
+    if (first === 0xfd) {
+      if (offset + 2 > buf.length) return null;
+      const v = buf.readUInt16LE(offset);
+      offset += 2;
+      return v;
+    }
+    if (first === 0xfe) {
+      if (offset + 4 > buf.length) return null;
+      const v = buf.readUInt32LE(offset);
+      offset += 4;
+      return v;
+    }
+    if (offset + 8 > buf.length) return null;
+    const v = Number(buf.readBigUInt64LE(offset));
+    offset += 8;
+    return Number.isSafeInteger(v) ? v : null;
+  };
+
+  // Elements header: 4-byte version + 1-byte flag.
+  if (buf.length < 6) return [];
+  offset = 5;
+  const vinLen = readVarInt();
+  if (vinLen === null || vinLen <= 0 || vinLen > 4096) return [];
+
+  const outpoints: string[] = [];
+  for (let i = 0; i < vinLen; i++) {
+    if (offset + 36 > buf.length) return outpoints;
+    const hashBytes = Uint8Array.from(buf.subarray(offset, offset + 32)).reverse();
+    const txid = Buffer.from(hashBytes).toString("hex");
+    offset += 32;
+    const rawIndex = buf.readUInt32LE(offset);
+    offset += 4;
+    const scriptLen = readVarInt();
+    if (scriptLen === null || offset + scriptLen + 4 > buf.length) return outpoints;
+    offset += scriptLen + 4; // skip scriptSig + nSequence
+    if (rawIndex !== 0xffffffff) {
+      const vout = (rawIndex & 0x3fffffff) >>> 0;
+      outpoints.push(outpointKey(txid, vout));
+      // Issuance inputs carry extra fields we do not parse; stop here safely.
+      if ((rawIndex & 0x80000000) !== 0) break;
+    }
+  }
+  return outpoints;
 }

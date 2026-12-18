@@ -20,7 +20,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ConversionError, GuardrailError, WalletError } from "../../errors.js";
 import { defaultLogger, type Logger } from "../../logger.js";
 
-export type SwapProviderId = "boltz" | "coinos";
+export type SwapProviderId = "satsrouting" | "boltz" | "coinos";
 
 export interface SwapProvider {
   readonly id: SwapProviderId;
@@ -28,42 +28,74 @@ export interface SwapProvider {
   readonly apiUrl: string;
   readonly wsUrl: string;
   readonly contact: string;
+  readonly active?: boolean;
 }
 
-export const SWAP_PROVIDERS: readonly SwapProvider[] = Object.freeze([
-  Object.freeze({
-    id: "boltz" as const,
-    name: "Boltz",
-    apiUrl: "https://api.boltz.exchange",
-    wsUrl: "wss://api.boltz.exchange/v2/ws",
-    contact: "https://boltz.exchange"
-  }),
-  Object.freeze({
-    id: "coinos" as const,
-    name: "Coinos",
-    apiUrl: "https://swap.coinos.io",
-    wsUrl: "wss://swap.coinos.io/v2/ws",
-    contact: "https://t.me/coinoswallet"
-  })
+const SATS_ROUTING_PROVIDER: SwapProvider = Object.freeze({
+  id: "satsrouting" as const,
+  name: "SATS Routing",
+  apiUrl: "https://api.satsrouting.exchange",
+  wsUrl: "wss://api.satsrouting.exchange/v2/ws",
+  contact: "https://satsrouting.exchange"
+});
+
+const BOLTZ_PROVIDER: SwapProvider = Object.freeze({
+  id: "boltz" as const,
+  name: "Boltz",
+  apiUrl: "https://api.boltz.exchange",
+  wsUrl: "wss://api.boltz.exchange/v2/ws",
+  contact: "https://boltz.exchange",
+  active: false
+});
+
+const COINOS_PROVIDER: SwapProvider = Object.freeze({
+  id: "coinos" as const,
+  name: "Coinos",
+  apiUrl: "https://swap.coinos.io",
+  wsUrl: "wss://swap.coinos.io/v2/ws",
+  contact: "https://t.me/coinoswallet",
+  active: false
+});
+
+/**
+ * Active Lightning swap providers, in priority order (frontend 6584dfa parity).
+ * No fallback to retired backends: if SATS Routing is unavailable, new
+ * Lightning swaps fail cleanly with SWAP_PROVIDER_UNAVAILABLE.
+ */
+export const SWAP_PROVIDERS: readonly SwapProvider[] = Object.freeze([SATS_ROUTING_PROVIDER]);
+
+/**
+ * Retired / disabled Lightning backends, retained ONLY so in-flight records
+ * created on them remain resolvable for watching, claiming, and refunding.
+ */
+export const INACTIVE_SWAP_PROVIDERS: readonly SwapProvider[] = Object.freeze([
+  BOLTZ_PROVIDER,
+  COINOS_PROVIDER
+]);
+
+export const ALL_SWAP_PROVIDERS: readonly SwapProvider[] = Object.freeze([
+  ...SWAP_PROVIDERS,
+  ...INACTIVE_SWAP_PROVIDERS
 ]);
 
 /**
  * The L-BTC → USDC/USDT route is not a plain swap. It rides Boltz's own hosted
  * engine — an EVM leg, a DEX, a bridge and a gas sponsor — none of which ships
- * with `boltz-backend`. A fallback operator can serve Lightning and still have
- * no such route, so this one stays PINNED rather than following the selection.
+ * with `boltz-backend`. SATS Routing only serves BTC/Lightning/Liquid swaps, so
+ * this one stays PINNED to Boltz rather than following Lightning.
  */
-export const STABLECOIN_PROVIDER: SwapProvider = SWAP_PROVIDERS[0]!;
+export const STABLECOIN_PROVIDER: SwapProvider = BOLTZ_PROVIDER;
 
 /**
  * Resolve a provider id persisted in a swap record. A swap belongs to whoever
  * created it: watching, claiming and refunding must go back to that backend
- * even when the process has since selected another (Boltz recovering must not
- * strand a Coinos swap, and vice versa). Records written before providers
- * existed carry no id — those are all Boltz swaps, so Boltz is the default.
+ * even when the provider is no longer active for new swaps (Boltz/Coinos
+ * retirement must not strand an in-flight swap). Records written before
+ * providers existed carry no id — those are all Boltz swaps, so Boltz remains
+ * the legacy default.
  */
 export function getProviderById(id: string | null | undefined): SwapProvider {
-  return SWAP_PROVIDERS.find((p) => p.id === id) ?? SWAP_PROVIDERS[0]!;
+  return ALL_SWAP_PROVIDERS.find((p) => p.id === id) ?? BOLTZ_PROVIDER;
 }
 
 /** No backend is creating swaps right now — typed, retryable, actionable (G3). */
@@ -172,10 +204,56 @@ const PROBE_TIMEOUT_MS = 8_000;
  */
 const AMOUNT_REFUSAL = /less than minimal|beneath.?minimal|below the minimum|too small|minimum amount/i;
 
+const PROBE_MAX_BODY_BYTES = 64 * 1024;
+
 export type ProbeFetch = (
   url: string,
-  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }
-) => Promise<{ status: number; text(): Promise<string> }>;
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body: string;
+    credentials?: "omit" | "same-origin" | "include";
+    redirect?: "error" | "follow" | "manual";
+    signal?: AbortSignal;
+  }
+) => Promise<{ status: number; body?: ReadableStream<Uint8Array> | null; text(): Promise<string> }>;
+
+async function readBoundedProbeText(
+  res: { body?: ReadableStream<Uint8Array> | null; text(): Promise<string> },
+  maxBytes: number
+): Promise<string> {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Probe response exceeded ${maxBytes} bytes`);
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // best effort
+      }
+    }
+  }
+  const text = String(await res.text());
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`Probe response exceeded ${maxBytes} bytes`);
+  }
+  return text;
+}
 
 function probeBody(): string {
   const preimageHash = new Uint8Array(32);
@@ -219,21 +297,50 @@ export async function probeProvider(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: probeBody(),
+      credentials: "omit",
+      redirect: "error",
       signal: controller.signal
     });
-    // An accepted probe is alive by the strongest possible evidence and a
-    // surprise worth saying out loud: 1 sat cleared a minimum, so either the
-    // limit moved or this backend does not enforce one, and the probe now
-    // leaves a real (unsettleable, unfunded) swap behind on every call.
-    if (res.status < 300) {
+    // An accepted probe is alive ONLY if the response is a genuine reverse-swap
+    // JSON object carrying non-empty string `id` and `invoice` (rejecting
+    // captive portals / HTML 200 error pages).
+    if (res.status >= 200 && res.status < 300) {
+      const text = await readBoundedProbeText(res, PROBE_MAX_BODY_BYTES);
+      let parsed: { id?: unknown; invoice?: unknown };
+      try {
+        parsed = JSON.parse(text) as { id?: unknown; invoice?: unknown };
+      } catch {
+        return false;
+      }
+      if (
+        typeof parsed?.id !== "string" ||
+        parsed.id.length === 0 ||
+        typeof parsed?.invoice !== "string" ||
+        parsed.invoice.length === 0
+      ) {
+        return false;
+      }
       logger.warn("swap provider ACCEPTED the 1-sat liveness probe — it created a swap", {
         provider: provider.id,
         status: res.status
       });
       return true;
     }
-    if (res.status >= 500) return false;
-    return AMOUNT_REFUSAL.test(await res.text());
+    // Must be HTTP 400 with a JSON `{ error }` amount complaint — NOT any other
+    // status (Boltz returned 401 and Coinos returned 404 when they stopped
+    // serving swaps; treating non-400 or non-JSON replies as alive would select
+    // a decommissioned backend — frontend 6584dfa parity).
+    if (res.status !== 400) return false;
+    const text = await readBoundedProbeText(res, PROBE_MAX_BODY_BYTES);
+    let errMsg = "";
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown };
+      if (typeof parsed?.error === "string") errMsg = parsed.error;
+    } catch {
+      return false;
+    }
+    if (!errMsg) return false;
+    return AMOUNT_REFUSAL.test(errMsg);
   } catch {
     // Unreachable, aborted, DNS failure — all mean "not this one".
     return false;
@@ -340,25 +447,27 @@ export function invalidateSelectionOnCreationFailure(err: unknown): boolean {
 }
 
 /**
- * The whole list to offer a swap to, starting with `first`. Everyone else keeps
- * the registry's order, so a fallback that answers is still only used until the
- * one above it is creating swaps again.
+ * The whole list to offer a swap to, starting with `first`. Active providers
+ * walk only `SWAP_PROVIDERS` (never falling back to retired backends); an
+ * explicitly-forced inactive provider (`active === false`) stays pinned to
+ * itself so dry-run harnesses validate THAT provider only.
  */
 export function providersFrom(first: SwapProvider): readonly SwapProvider[] {
+  if (first.active === false) return [first];
   return [first, ...SWAP_PROVIDERS.filter((p) => p.id !== first.id)];
 }
 
 /**
- * Pin the selection to one provider by id, skipping the probe. For the dry-run
- * harness: the probe picks whoever is healthy, but validating a provider means
- * running against THAT provider, including one the probe would have skipped.
+ * Pin the selection to one provider by id, skipping the probe. Searches
+ * `ALL_SWAP_PROVIDERS` so the dry-run harness and tests can target any known
+ * provider (including retired ones like Boltz/Coinos).
  */
 export function forceSwapProvider(id: SwapProviderId): SwapProvider {
-  const provider = SWAP_PROVIDERS.find((p) => p.id === id);
+  const provider = ALL_SWAP_PROVIDERS.find((p) => p.id === id);
   if (!provider) {
     throw new ConversionError(
       "SWAP_PROVIDER_UNAVAILABLE",
-      `Unknown swap provider "${id}" — known: ${SWAP_PROVIDERS.map((p) => p.id).join(", ")}`
+      `Unknown swap provider "${id}" — known: ${ALL_SWAP_PROVIDERS.map((p) => p.id).join(", ")}`
     );
   }
   selected = provider;
@@ -462,9 +571,9 @@ export function withProvider<T>(provider: SwapProvider, fn: () => Promise<T>): P
   return activeApiUrl.run(provider.apiUrl, fn);
 }
 
-/** The API base the CURRENT call chain talks to. */
+/** The API base the CURRENT call chain talks to (historical default: Boltz). */
 export function currentBoltzApiUrl(): string {
-  return activeApiUrl.getStore() ?? SWAP_PROVIDERS[0]!.apiUrl;
+  return activeApiUrl.getStore() ?? BOLTZ_PROVIDER.apiUrl;
 }
 
 /**

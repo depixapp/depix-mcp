@@ -37,6 +37,8 @@ export interface PendingWithdrawalRecord {
   /** Present from state "signed" — the EXACT bytes re-broadcast on resume. */
   signedTxHex?: string;
   txid?: string;
+  /** Outpoints (`txid:vout`) spent by `signedTxHex`, for post-resume UTXO freshness. */
+  spentOutpoints?: string[];
   /** The wire body, so resume-of-"requested" re-POSTs with the same key. */
   request: WithdrawRequestBody;
   /**
@@ -210,12 +212,15 @@ export class PendingWithdrawals {
    */
   async markSigned(
     idempotencyKey: string,
-    fields: { withdrawalId: string; signedTxHex: string; txid: string }
+    fields: { withdrawalId: string; signedTxHex: string; txid: string; spentOutpoints?: string[] }
   ): Promise<void> {
     await this.patch(idempotencyKey, (record) => {
       record.withdrawalId = fields.withdrawalId;
       record.signedTxHex = fields.signedTxHex;
       record.txid = fields.txid;
+      if (fields.spentOutpoints && fields.spentOutpoints.length > 0) {
+        record.spentOutpoints = [...fields.spentOutpoints];
+      }
       record.state = "signed";
     });
   }

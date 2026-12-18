@@ -272,6 +272,12 @@ export function mapApiError(
     case "account_blocked":
       message = "This account is blocked. Contact support.";
       break;
+    case "account_suspended":
+      message = "This account is currently suspended. Contact support.";
+      break;
+    case "account_deleted":
+      message = "This account has been deleted. Contact support if this is unexpected.";
+      break;
     case "merchant_required":
       message =
         "Your key is valid but has no merchant profile. Create one in the DePix App dashboard (this MCP cannot create merchants).";
@@ -279,14 +285,63 @@ export function mapApiError(
     case "live_access_required":
       message = "This action requires a live key (sk_live_).";
       break;
+    case "verification_required":
+      message =
+        "This operation requires a verified account. Call `get_onboarding_status` to see which verification steps remain.";
+      break;
+    case "verification_requirements_not_met":
+      message =
+        "The account does not meet the verification requirements yet. Call `get_onboarding_status` to see what is missing.";
+      break;
+    case "verification_tax_number_in_use":
+      message =
+        "This CPF/CNPJ has already been used to verify another account. Each document can verify only one account.";
+      break;
+    case "verification_unavailable":
+      message =
+        "Account verification is temporarily unavailable. Retry later or contact support.";
+      break;
+    case "domain_required":
+      message =
+        "Receiving payments from third parties requires a verified domain. Prove control of your domain via `verify_domain`.";
+      break;
+    case "graduation_pending":
+      message =
+        "This capability unlocks after the account graduates. Prove a domain via `verify_domain` and check account status.";
+      break;
     case "whatsapp_verification_required":
       message = "This action requires WhatsApp verification on the account.";
+      break;
+    case "first_withdraw_tax_number_mismatch":
+      message =
+        "The account's first withdrawal must go to the same CPF/CNPJ that paid its first completed deposit. Later withdrawals are unrestricted.";
       break;
     case "withdraw_disabled":
       message = "Withdrawals are currently disabled for this account.";
       break;
     case "external_wallet_disabled":
       message = "External-wallet withdrawals are disabled for this account.";
+      break;
+    case "product_has_active_checkout":
+      message = "Cannot delete this product while it has an active or pending checkout.";
+      break;
+    case "charge_already_paid":
+      message = "This charge has already been paid.";
+      break;
+    case "charge_payment_in_progress":
+      message = "A payment for this charge is already being processed.";
+      break;
+    case "charge_payment_pending":
+      message = "An unpaid payment code is already open for this charge.";
+      break;
+    case "ticket_closed":
+      message = "This support ticket is closed. Open a new ticket to continue.";
+      break;
+    case "ticket_open":
+      message = "This support ticket is still open. Only a closed ticket can be rated.";
+      break;
+    case "already_rated":
+      message = "This support ticket has already been rated.";
       break;
     case "sandbox_only":
       message = "This action is sandbox-only. Use an sk_test_ key and a sandbox resource.";

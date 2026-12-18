@@ -640,7 +640,9 @@ type ForeignPsetSigner = (
   psetB64: string,
   validate: (inspection: SwapPsetInspection) => void,
   /** The UTXOs handed to start_quotes — the only wallet inputs this PSET may spend. */
-  offered: readonly SwapOutpointRef[]
+  offered: readonly SwapOutpointRef[],
+  /** Optional callback reporting the exact wallet-owned outpoints spent by the signed PSET. */
+  onWalletInputsSpent?: (outpoints: readonly string[]) => void
 ) => Promise<string>;
 
 /**
@@ -658,7 +660,7 @@ export function resolveQuoteStream(quote: SideSwapQuote): SwapQuoteStream | unde
 
 /** Real foreign-PSET signer (addDetails → validate → sign → finalize). */
 export function makeForeignPsetSigner(hooks: ConvertWalletHooks): ForeignPsetSigner {
-  return async (psetB64, validate, offered) => {
+  return async (psetB64, validate, offered, onWalletInputsSpent) => {
     const wollet = await hooks.ensureWollet();
     let pset: InstanceType<typeof Pset>;
     try {
@@ -696,11 +698,13 @@ export function makeForeignPsetSigner(hooks: ConvertWalletHooks): ForeignPsetSig
         );
       }
       assertSwapSpendsOnlyOfferedUtxos(spent, walletOutpoints, offered);
+      const actualSpentWalletOutpoints = spent.filter((op) => walletOutpoints.has(op));
       const inspection = inspectSwapPset(pset as unknown as LwkPsetLike, wollet as unknown as LwkWolletLike);
       validate(inspection); // throws SWAP_VALIDATION_FAILED (fail-closed) — BEFORE signing
       psetTakenBySigner = true; // signWithEphemeralSigner → signer.sign() consumes `pset`
       const signed = await signWithEphemeralSigner(hooks, pset);
       finalized = wollet.finalize(signed); // consumes `signed`
+      onWalletInputsSpent?.(actualSpentWalletOutpoints);
       return finalized.toString();
     } finally {
       try {
@@ -870,6 +874,7 @@ export class SwapQuoteStream {
       // Captured by the validate callback: the actual post-fee recv the PSET
       // credits us (SideSwap's quoted recv is pre-fee — see declaredFeesSats).
       let actualRecvSats: bigint | null = null;
+      let actualSpentOutpoints: readonly string[] | null = null;
       const signedPset = await signForeignPset(
         pset,
         (inspection) => {
@@ -883,7 +888,10 @@ export class SwapQuoteStream {
             feeAssetId: quote.feeAssetId
           });
         },
-        this.deps.offeredUtxos
+        this.deps.offeredUtxos,
+        (outpoints) => {
+          actualSpentOutpoints = outpoints;
+        }
       );
 
       // The ForeignPsetSigner contract REQUIRES validate() to run before it
@@ -907,7 +915,26 @@ export class SwapQuoteStream {
       // Account the SENT side at signing time (§4.5) — BEFORE taker_sign asks
       // SideSwap to broadcast (parity with send() recording before broadcast).
       await hooks.recordSpend(brlCents, "sideswap-swap");
-      const { txid } = await client.takerSign({ quoteId: quote.quoteId, signedPset });
+      const spentToNote =
+        actualSpentOutpoints !== null
+          ? actualSpentOutpoints
+          : this.deps.offeredUtxos.map((u) => outpointKey(u.txid, u.vout));
+      let txid: string;
+      try {
+        ({ txid } = await client.takerSign({ quoteId: quote.quoteId, signedPset }));
+        // SideSwap broadcasts the signed swap tx, spending only the wallet inputs
+        // actually consumed by the PSET (falling back to offeredUtxos only when
+        // a custom test signer didn't report them).
+        hooks.noteSpentOutpoints?.(spentToNote);
+      } catch (err) {
+        if (
+          err instanceof SideSwapError &&
+          (err.code === SS_ERROR.TIMEOUT || err.code === SS_ERROR.CONNECTION_LOST)
+        ) {
+          hooks.noteSpentOutpoints?.(spentToNote);
+        }
+        throw err;
+      }
       return {
         txid,
         from: quote.from,
@@ -986,6 +1013,7 @@ export class SideSwapMarket {
       throw new WalletError("INVALID_AMOUNT", "amountSats must be a positive bigint");
     }
 
+    await this.hooks.ensureFreshView?.();
     const wollet = await this.hooks.ensureWollet();
     // Select confirmed from-asset UTXOs FIRST, so a doomed quote does not burn
     // receive-address indices (they are derived only once funds are proven).
@@ -1007,7 +1035,13 @@ export class SideSwapMarket {
     const changeAddress = await this.hooks.getReceiveAddress();
     const expectedScriptHex = liquidScriptHex(receiveAddress);
 
-    const client = this.clientFactory({});
+    const client = this.clientFactory({
+      onLoginFailed: (err) => {
+        this.hooks.logger.warn("sideswap partner login failed — continuing unattributed", {
+          code: err.code
+        });
+      }
+    });
     await client.connect();
     await this.waitForMarkets(client);
 

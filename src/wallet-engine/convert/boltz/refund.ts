@@ -56,12 +56,31 @@ export interface SubmarineRefundRecord {
   timeoutBlockHeight: number;
   refundPrivateKeyHex: string;
   refundPublicKeyHex: string;
+  lockupAddress?: string;
+  lockupTxid?: string;
+  expectedAmountSats?: number;
 }
 
 export interface RefundResult {
   refundTxId: string | null;
   cooperative: boolean;
+  /**
+   * True when more than one unspent UTXO was seen at the lockup address during
+   * refund — callers MUST keep the swap record (and its refundPrivateKeyHex)
+   * until a subsequent sweep confirms no UTXOs remain (frontend 7edc86c parity).
+   */
+  hasRemainingUtxos?: boolean;
 }
+
+export type LockupCandidatesResult =
+  | readonly (string | null | undefined)[]
+  | {
+      hexes: readonly (string | null | undefined)[];
+      utxoCount?: number | null;
+      unknownUtxoCount?: boolean;
+    }
+  | null
+  | undefined;
 
 interface RefundKeys {
   privateKey: Uint8Array;
@@ -82,6 +101,12 @@ export interface BuildRefundTxParams {
   refundKeys: RefundKeys;
   refundAddress: string;
   cooperative?: boolean;
+  /**
+   * Minimum expected output value (sats). Used on multi-UTXO candidate sweeps
+   * so a dust decoy alongside the real lockup cannot be chosen ahead of the
+   * real lockup (frontend 7edc86c parity).
+   */
+  minInputSum?: number;
 }
 
 async function resolveFeeRate(): Promise<number> {
@@ -114,7 +139,8 @@ export async function buildRefundTx(params: BuildRefundTxParams): Promise<string
     lockupTxHex,
     refundKeys,
     refundAddress,
-    cooperative = true
+    cooperative = true,
+    minInputSum = 0
   } = params;
   const provider = params.provider ?? getProviderById(undefined);
 
@@ -165,6 +191,14 @@ export async function buildRefundTx(params: BuildRefundTxParams): Promise<string
   ];
 
   const inputSum = await utxo.getOutputAmount(LBTC, details[0]);
+  if (Number.isFinite(minInputSum) && minInputSum > 0 && inputSum < minInputSum) {
+    const err = new ConversionError(
+      "SWAP_VALIDATION_FAILED",
+      `refund: lockup output pays ${inputSum} sats, below expected ${minInputSum}`
+    );
+    (err as { shortLockup?: boolean }).shortLockup = true;
+    throw err;
+  }
   const decoded = utxo.decodeAddress(LBTC, refundAddress, NETWORK);
   const timeout = Number(timeoutBlockHeight) || 0;
   const lockTime = refundLockTime(cooperative, timeout);
@@ -224,6 +258,7 @@ export function buildSubmarineRefundTx(args: {
   refundAddress: string;
   cooperative?: boolean;
   provider?: SwapProvider;
+  minInputSum?: number;
 }): Promise<string> {
   return buildRefundTx({
     ...(args.provider ? { provider: args.provider } : {}),
@@ -236,7 +271,8 @@ export function buildSubmarineRefundTx(args: {
     lockupTxHex: args.lockupTxHex,
     refundKeys: args.refundKeys,
     refundAddress: args.refundAddress,
-    cooperative: args.cooperative ?? true
+    cooperative: args.cooperative ?? true,
+    ...(args.minInputSum !== undefined ? { minInputSum: args.minInputSum } : {})
   });
 }
 
@@ -255,6 +291,9 @@ export interface ChainRefundRecord {
   timeoutBlockHeight: number;
   refundPrivateKeyHex: string;
   refundPublicKeyHex: string;
+  lockupAddress?: string;
+  lockupTxid?: string;
+  lockAmountSats?: number;
 }
 
 /** CHAIN lockup refund builder — Boltz's key is serverPublicKey. */
@@ -265,6 +304,7 @@ export function buildChainRefundTx(args: {
   refundAddress: string;
   cooperative?: boolean;
   provider?: SwapProvider;
+  minInputSum?: number;
 }): Promise<string> {
   return buildRefundTx({
     ...(args.provider ? { provider: args.provider } : {}),
@@ -277,7 +317,8 @@ export function buildChainRefundTx(args: {
     lockupTxHex: args.lockupTxHex,
     refundKeys: args.refundKeys,
     refundAddress: args.refundAddress,
-    cooperative: args.cooperative ?? true
+    cooperative: args.cooperative ?? true,
+    ...(args.minInputSum !== undefined ? { minInputSum: args.minInputSum } : {})
   });
 }
 
@@ -291,8 +332,14 @@ export interface RefundDeps {
   getRefundAddress: () => Promise<string>;
   /** Override the lockup-hex fetch (default: boltz-swaps/client getLockupTransaction). */
   getLockupHex?: () => Promise<string | null | undefined>;
+  /** Trustless Esplora fallback for single lockup tx hex (used when getLockupTxHexes absent). */
+  getLockupTxHex?: (record: SubmarineRefundRecord) => Promise<string | null | undefined>;
+  /** Trustless Esplora UTXO candidate list — ALWAYS merged with provider's answer (7369b40 parity). */
+  getLockupTxHexes?: (record: SubmarineRefundRecord) => Promise<LockupCandidatesResult>;
   /** Override the L-BTC broadcast (default: boltz-swaps/client broadcastApiTransaction). */
   broadcast?: (asset: string, txHex: string) => Promise<{ id?: string } | null>;
+  /** Trustless Esplora raw-tx broadcast fallback (preferred on timeout refunds, 6584dfa parity). */
+  broadcastFallback?: (txHex: string) => Promise<{ id?: string } | null>;
   /** Override the chain-height read for the timeout gate. */
   getBlockHeight?: () => Promise<number | null>;
   /** Override the tx builder (tests). */
@@ -303,6 +350,7 @@ export interface RefundDeps {
     refundAddress: string;
     cooperative?: boolean;
     provider?: SwapProvider;
+    minInputSum?: number;
   }) => Promise<string>;
 }
 
@@ -311,7 +359,10 @@ export interface ChainRefundDeps {
   provider?: SwapProvider;
   getRefundAddress: () => Promise<string>;
   getLockupHex?: () => Promise<string | null | undefined>;
+  getLockupTxHex?: (record: ChainRefundRecord) => Promise<string | null | undefined>;
+  getLockupTxHexes?: (record: ChainRefundRecord) => Promise<LockupCandidatesResult>;
   broadcast?: (asset: string, txHex: string) => Promise<{ id?: string } | null>;
+  broadcastFallback?: (txHex: string) => Promise<{ id?: string } | null>;
   getBlockHeight?: () => Promise<number | null>;
   refund?: (args: {
     swap: ChainRefundRecord;
@@ -320,7 +371,109 @@ export interface ChainRefundDeps {
     refundAddress: string;
     cooperative?: boolean;
     provider?: SwapProvider;
+    minInputSum?: number;
   }) => Promise<string>;
+}
+
+interface LockupCandidates {
+  hexes: string[];
+  utxoCount: number;
+  unknownUtxoCount: boolean;
+}
+
+/**
+ * Gather candidate lockup tx hexes from BOTH the swap backend and Esplora
+ * (when available), deduplicated (frontend 7369b40 parity). Never trust an
+ * online backend's single answer alone to set utxoCount=1 or short-circuit
+ * Esplora: a hostile online backend could return a dust decoy or bogus tx hex
+ * to skip the real lockup or trigger premature deletion of refundPrivateKeyHex.
+ */
+async function collectLockupCandidates<R extends { swapId: string }>(args: {
+  record: R;
+  swapType: "submarine" | "chain";
+  provider: SwapProvider;
+  deps: {
+    getLockupHex?: () => Promise<string | null | undefined>;
+    getLockupTxHex?: (record: R) => Promise<string | null | undefined>;
+    getLockupTxHexes?: (record: R) => Promise<LockupCandidatesResult>;
+  };
+}): Promise<LockupCandidates> {
+  const { record, swapType, provider, deps } = args;
+  const hexes: string[] = [];
+  const seen = new Set<string>();
+  const pushHex = (h: unknown): void => {
+    if (typeof h === "string" && h.length > 0 && !seen.has(h)) {
+      seen.add(h);
+      hexes.push(h);
+    }
+  };
+
+  if (typeof deps.getLockupHex === "function") {
+    try {
+      pushHex(await withProvider(provider, deps.getLockupHex));
+    } catch {
+      // fall through to Esplora candidates if available
+    }
+  } else {
+    try {
+      await ensureBoltzConfig();
+      const [{ getLockupTransaction }, { SwapType }] = (await Promise.all([
+        import("boltz-swaps/client"),
+        import("boltz-swaps/types")
+      ])) as unknown as [
+        { getLockupTransaction: (id: string, t: unknown) => Promise<{ hex?: string }> },
+        { SwapType: { Submarine: unknown; Chain: unknown } }
+      ];
+      const t = swapType === "chain" ? SwapType.Chain : SwapType.Submarine;
+      pushHex(await withProvider(provider, async () => (await getLockupTransaction(record.swapId, t))?.hex));
+    } catch {
+      // provider may be offline — rely on Esplora
+    }
+  }
+
+  let utxoCount = hexes.length;
+  let unknownUtxoCount = false;
+  if (typeof deps.getLockupTxHexes === "function") {
+    try {
+      const res = await deps.getLockupTxHexes(record);
+      if (res == null) {
+        // Esplora UTXO query returned null/undefined — UTXO count is unverified,
+        // so callers must NOT delete refundPrivateKeyHex.
+        unknownUtxoCount = true;
+      } else if (Array.isArray(res)) {
+        let nonEmpty = 0;
+        for (const h of res) {
+          if (typeof h === "string" && h.length > 0) nonEmpty++;
+          pushHex(h);
+        }
+        utxoCount = Math.max(utxoCount, nonEmpty);
+      } else if (typeof res === "object" && "hexes" in res && Array.isArray(res.hexes)) {
+        let nonEmpty = 0;
+        for (const h of res.hexes) {
+          if (typeof h === "string" && h.length > 0) nonEmpty++;
+          pushHex(h);
+        }
+        if (res.unknownUtxoCount === true || res.utxoCount === null) {
+          unknownUtxoCount = true;
+        } else {
+          const reported = Number(res.utxoCount);
+          utxoCount = Math.max(utxoCount, Number.isFinite(reported) && reported > 0 ? reported : nonEmpty);
+        }
+      }
+    } catch {
+      // Esplora candidate lookup failed — UTXO set is unverified; keep any
+      // provider hex collected above, but force hasRemainingUtxos = true.
+      unknownUtxoCount = true;
+    }
+  } else if (hexes.length === 0 && typeof deps.getLockupTxHex === "function") {
+    try {
+      pushHex(await deps.getLockupTxHex(record));
+      utxoCount = Math.max(utxoCount, hexes.length);
+    } catch {
+      // leave empty
+    }
+  }
+  return { hexes, utxoCount, unknownUtxoCount };
 }
 
 /**
@@ -340,47 +493,118 @@ async function runRefund<R>(args: {
     refundAddress: string;
     cooperative?: boolean;
     provider?: SwapProvider;
+    minInputSum?: number;
   }) => Promise<string>;
-  getLockupHex: () => Promise<string | null | undefined>;
+  getLockupCandidates: () => Promise<LockupCandidates>;
+  expectedAmountSats?: number;
   timeoutBlockHeight: number;
   deps: {
     provider?: SwapProvider;
     getRefundAddress: () => Promise<string>;
     broadcast?: RefundDeps["broadcast"];
+    broadcastFallback?: RefundDeps["broadcastFallback"];
     getBlockHeight?: RefundDeps["getBlockHeight"];
   };
 }): Promise<RefundResult> {
-  const { record, refundKeys, refundFn, getLockupHex, timeoutBlockHeight, deps } = args;
+  const { record, refundKeys, refundFn, getLockupCandidates, expectedAmountSats, timeoutBlockHeight, deps } =
+    args;
   const provider = deps.provider ?? getProviderById(undefined);
   const refundAddress = await deps.getRefundAddress();
-  const lockupTxHex = await withProvider(provider, getLockupHex);
-  if (!lockupTxHex) {
+  const { hexes, utxoCount, unknownUtxoCount } = await getLockupCandidates();
+  if (!Array.isArray(hexes) || hexes.length === 0) {
     throw new ConversionError("SWAP_VALIDATION_FAILED", "refund: lockup transaction unavailable");
   }
+  const baseHasRemainingUtxos = unknownUtxoCount || utxoCount > 1;
+  const expectedMin =
+    typeof expectedAmountSats === "number" && Number.isFinite(expectedAmountSats) && expectedAmountSats > 0
+      ? expectedAmountSats
+      : 0;
 
-  const broadcast =
-    deps.broadcast ??
-    (async (asset: string, txHex: string) => {
-      const { broadcastApiTransaction } = (await import("boltz-swaps/client")) as unknown as {
-        broadcastApiTransaction: (a: string, h: string) => Promise<{ id?: string }>;
-      };
-      return broadcastApiTransaction(asset, txHex);
-    });
+  const broadcastViaProvider = async (asset: string, txHex: string): Promise<{ id?: string } | null> => {
+    const { broadcastApiTransaction } = (await import("boltz-swaps/client")) as unknown as {
+      broadcastApiTransaction: (a: string, h: string) => Promise<{ id?: string }>;
+    };
+    return broadcastApiTransaction(asset, txHex);
+  };
+
+  // Broadcast helper preserving injected test `deps.broadcast` and adding an
+  // Esplora fallback when the swap backend is offline/uncooperative. On the
+  // trustless timeout path, prefer Esplora first so the refund still lands on
+  // Liquid even if the swap provider is completely gone (6584dfa parity).
+  const broadcastRefund = async (
+    txHex: string,
+    preferFallback: boolean
+  ): Promise<{ id?: string } | null> => {
+    if (typeof deps.broadcast === "function") {
+      return withProvider(provider, () => deps.broadcast!("L-BTC", txHex));
+    }
+    if (preferFallback && typeof deps.broadcastFallback === "function") {
+      try {
+        return await deps.broadcastFallback(txHex);
+      } catch (fallbackErr) {
+        try {
+          return await withProvider(provider, () => broadcastViaProvider("L-BTC", txHex));
+        } catch {
+          throw fallbackErr;
+        }
+      }
+    }
+    try {
+      return await withProvider(provider, () => broadcastViaProvider("L-BTC", txHex));
+    } catch (providerErr) {
+      if (typeof deps.broadcastFallback === "function") {
+        return await deps.broadcastFallback(txHex);
+      }
+      throw providerErr;
+    }
+  };
+
+  // Build + broadcast against the first candidate lockup tx that passes.
+  // When expectedMin > 0:
+  //   - On the COOPERATIVE pass, NEVER drop minInputSum to 0: a hostile backend
+  //     returning only a dust decoy during an Esplora outage must never trick
+  //     us into co-signing a decoy sweep and marking the swap refunded.
+  //   - On the trustless TIMEOUT script-path pass, try expectedMin first and
+  //     allow a fallback sweep (< expectedMin) even when hexes.length === 1; if
+  //     that fallback sweeps < expectedMin, ALWAYS set hasRemainingUtxos = true
+  //     so refundPrivateKeyHex is kept until Esplora confirms 0 UTXOs remain.
+  const tryCandidates = async (cooperative: boolean, preferFallback: boolean): Promise<RefundResult> => {
+    const passes =
+      expectedMin > 0 ? (cooperative ? [expectedMin] : [expectedMin, 0]) : [0];
+    let lastErr: unknown;
+    for (const minInputSum of passes) {
+      const partialSweep = expectedMin > 0 && minInputSum === 0;
+      for (const lockupTxHex of hexes) {
+        try {
+          const txHex = await withProvider(provider, () =>
+            refundFn({
+              swap: record,
+              lockupTxHex,
+              refundKeys,
+              refundAddress,
+              cooperative,
+              provider,
+              ...(minInputSum > 0 ? { minInputSum } : {})
+            })
+          );
+          const res = await broadcastRefund(txHex, preferFallback);
+          const hasRemainingUtxos = baseHasRemainingUtxos || partialSweep;
+          return {
+            refundTxId: res?.id ?? null,
+            cooperative,
+            ...(hasRemainingUtxos ? { hasRemainingUtxos: true } : {})
+          };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+    throw lastErr;
+  };
 
   // 1. Cooperative refund — fast, broadcastable now.
   try {
-    const res = await withProvider(provider, async () => {
-      const txHex = await refundFn({
-        swap: record,
-        lockupTxHex,
-        refundKeys,
-        refundAddress,
-        cooperative: true,
-        provider
-      });
-      return broadcast("L-BTC", txHex);
-    });
-    return { refundTxId: res?.id ?? null, cooperative: true };
+    return await tryCandidates(true, false);
   } catch (coopErr) {
     // 2. Cooperative failed → trustless TIMEOUT refund. Only valid once the lock
     //    has expired (the tx's nLockTime is non-final before then).
@@ -396,20 +620,7 @@ async function runRefund<R>(args: {
         coopErr
       );
     }
-    const res = await withProvider(provider, async () => {
-      // The trustless script-path refund needs no co-signature, but the
-      // broadcast still goes through the backend holding the lockup.
-      const txHex = await refundFn({
-        swap: record,
-        lockupTxHex,
-        refundKeys,
-        refundAddress,
-        cooperative: false,
-        provider
-      });
-      return broadcast("L-BTC", txHex);
-    });
-    return { refundTxId: res?.id ?? null, cooperative: false };
+    return await tryCandidates(false, true);
   }
 }
 
@@ -443,27 +654,18 @@ export async function refundSubmarineSwap(
     throw new TypeError("refundSubmarineSwap: record is missing refund material");
   }
   await ensureBoltzConfig();
+  const provider = deps.provider ?? getProviderById(undefined);
   const refundKeys: RefundKeys = {
     privateKey: hex.decode(record.refundPrivateKeyHex),
     publicKey: hex.decode(record.refundPublicKeyHex)
   };
-  const getLockupHex =
-    deps.getLockupHex ??
-    (async () => {
-      const [{ getLockupTransaction }, { SwapType }] = (await Promise.all([
-        import("boltz-swaps/client"),
-        import("boltz-swaps/types")
-      ])) as unknown as [
-        { getLockupTransaction: (id: string, t: unknown) => Promise<{ hex?: string }> },
-        { SwapType: { Submarine: unknown } }
-      ];
-      return (await getLockupTransaction(record.swapId, SwapType.Submarine))?.hex;
-    });
   return runRefund({
     record,
     refundKeys,
     refundFn: deps.refund ?? buildSubmarineRefundTx,
-    getLockupHex,
+    getLockupCandidates: () =>
+      collectLockupCandidates({ record, swapType: "submarine", provider, deps }),
+    expectedAmountSats: Number(record.expectedAmountSats) || 0,
     timeoutBlockHeight: Number(record.timeoutBlockHeight) || 0,
     deps
   });
@@ -491,27 +693,17 @@ export async function refundChainSwap(
     throw new TypeError("refundChainSwap: record is missing refund material");
   }
   await ensureBoltzConfig();
+  const provider = deps.provider ?? getProviderById(undefined);
   const refundKeys: RefundKeys = {
     privateKey: hex.decode(record.refundPrivateKeyHex),
     publicKey: hex.decode(record.refundPublicKeyHex)
   };
-  const getLockupHex =
-    deps.getLockupHex ??
-    (async () => {
-      const [{ getLockupTransaction }, { SwapType }] = (await Promise.all([
-        import("boltz-swaps/client"),
-        import("boltz-swaps/types")
-      ])) as unknown as [
-        { getLockupTransaction: (id: string, t: unknown) => Promise<{ hex?: string }> },
-        { SwapType: { Chain: unknown } }
-      ];
-      return (await getLockupTransaction(record.swapId, SwapType.Chain))?.hex;
-    });
   return runRefund({
     record,
     refundKeys,
     refundFn: deps.refund ?? buildChainRefundTx,
-    getLockupHex,
+    getLockupCandidates: () => collectLockupCandidates({ record, swapType: "chain", provider, deps }),
+    expectedAmountSats: Number(record.lockAmountSats) || 0,
     timeoutBlockHeight: Number(record.timeoutBlockHeight) || 0,
     deps
   });

@@ -1,15 +1,19 @@
-// Swap-provider registry, liveness probe and per-call routing (§5.3).
+// Swap-provider registry, liveness probe and per-call routing (§5.3, frontend
+// 6584dfa parity).
 //
-// The probe is the whole point: a backend with swap creation switched off still
-// answers every GET with a healthy-looking pair matrix, so liveness has to come
-// from the creation path and be read from the MESSAGE, not the status code.
-// Nothing here touches the network — every probe fetch is injected.
+// SATS Routing is the sole active Lightning provider (SWAP_PROVIDERS). Boltz
+// and Coinos live in INACTIVE_SWAP_PROVIDERS / ALL_SWAP_PROVIDERS strictly so
+// existing persisted swap records remain resolvable for watching, claiming, and
+// refunding — they are NEVER probed or used as fallback for new Lightning swaps.
+// The stablecoin route stays pinned to Boltz (STABLECOIN_PROVIDER).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ensureBoltzConfig,
   resetBoltzConfigForTests
 } from "../../src/wallet-engine/convert/boltz/client.js";
 import {
+  ALL_SWAP_PROVIDERS,
+  INACTIVE_SWAP_PROVIDERS,
   SELECTION_TTL_MS,
   SWAP_PROVIDERS,
   STABLECOIN_PROVIDER,
@@ -35,11 +39,12 @@ import {
   isDepixSdkError
 } from "../../src/wallet-engine/errors.js";
 
-const BOLTZ = SWAP_PROVIDERS[0]!;
-const COINOS = SWAP_PROVIDERS[1]!;
+const SATS_ROUTING = getProviderById("satsrouting");
+const BOLTZ = getProviderById("boltz");
+const COINOS = getProviderById("coinos");
 
 const DISABLED = { status: 400, body: '{"error":"swap creation is disabled"}' };
-const ALIVE = { status: 400, body: '{"error":"1 is less than minimal of 25000"}' };
+const ALIVE = { status: 400, body: '{"error":"1 is less than minimal of 100"}' };
 
 /** A probe fetch scripted per provider host, recording every request it saw. */
 function scriptedProbe(byHost: Record<string, { status: number; body: string } | "throw">) {
@@ -61,63 +66,79 @@ afterEach(() => {
   resetSwapProviderSelection();
 });
 
-describe("probeProvider — liveness comes from the creation path, read as a message", () => {
+describe("provider registry — SATS Routing active, Boltz & Coinos retired (recovery-only)", () => {
+  it("lists only SATS Routing as active Lightning provider and keeps Boltz/Coinos inactive", () => {
+    expect(SWAP_PROVIDERS.map((p) => p.id)).toEqual(["satsrouting"]);
+    expect(INACTIVE_SWAP_PROVIDERS.map((p) => p.id)).toEqual(["boltz", "coinos"]);
+    expect(ALL_SWAP_PROVIDERS.map((p) => p.id)).toEqual(["satsrouting", "boltz", "coinos"]);
+    expect(SATS_ROUTING.apiUrl).toBe("https://api.satsrouting.exchange");
+    expect(SATS_ROUTING.wsUrl).toBe("wss://api.satsrouting.exchange/v2/ws");
+    expect(BOLTZ.active).toBe(false);
+    expect(COINOS.active).toBe(false);
+    expect(STABLECOIN_PROVIDER.id).toBe("boltz");
+  });
+});
+
+describe("probeProvider — liveness comes from the creation path, read as HTTP 400 JSON complaint", () => {
   it("posts a creation request no backend can accept, and never asks for a swap it could get", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
-    await probeProvider(BOLTZ, fetchImpl);
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
+    await probeProvider(SATS_ROUTING, fetchImpl);
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe(`${BOLTZ.apiUrl}/v2/swap/reverse`);
-    // 1 sat is below every known backend minimum, so the creation path runs and
-    // rejects before anything is created.
+    expect(calls[0]!.url).toBe(`${SATS_ROUTING.apiUrl}/v2/swap/reverse`);
     expect(calls[0]!.body).toMatchObject({ from: "BTC", to: "L-BTC", invoiceAmount: 1 });
   });
 
-  it("reads the complaint, not the status: both answers are HTTP 400", async () => {
-    const disabled = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED });
-    const alive = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
-    expect(await probeProvider(BOLTZ, disabled.fetchImpl)).toBe(false);
-    expect(await probeProvider(BOLTZ, alive.fetchImpl)).toBe(true);
+  it("reads the JSON error complaint on HTTP 400", async () => {
+    const disabled = scriptedProbe({ [SATS_ROUTING.apiUrl]: DISABLED });
+    const alive = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
+    expect(await probeProvider(SATS_ROUTING, disabled.fetchImpl)).toBe(false);
+    expect(await probeProvider(SATS_ROUTING, alive.fetchImpl)).toBe(true);
   });
 
-  it("treats a 5xx, an unreachable host and a maintenance notice as dead", async () => {
+  it("rejects 401/403/404/5xx, unreachable hosts, non-JSON 400, and maintenance notices", async () => {
     for (const scripted of [
+      { status: 401, body: '{"error":"Unauthorized"}' },
+      { status: 401, body: '{"error":"1 is less than minimal of 100"}' },
+      { status: 403, body: '{"error":"Forbidden"}' },
+      { status: 404, body: '{"error":"Not Found"}' },
       { status: 502, body: "bad gateway" },
+      { status: 400, body: "1 is less than minimal of 100" }, // plain text, not JSON
       { status: 400, body: "backend is under maintenance" },
-      { status: 400, body: '{"error":"swaps are currently disabled"}' }
+      { status: 400, body: '{"error":"swaps are currently disabled"}' },
+      { status: 400, body: '{"error":""}' }
     ]) {
-      const { fetchImpl } = scriptedProbe({ [BOLTZ.apiUrl]: scripted });
-      expect(await probeProvider(BOLTZ, fetchImpl)).toBe(false);
+      const { fetchImpl } = scriptedProbe({ [SATS_ROUTING.apiUrl]: scripted });
+      expect(await probeProvider(SATS_ROUTING, fetchImpl)).toBe(false);
     }
     const { fetchImpl } = scriptedProbe({});
-    expect(await probeProvider(BOLTZ, fetchImpl)).toBe(false);
+    expect(await probeProvider(SATS_ROUTING, fetchImpl)).toBe(false);
   });
 
   it("uses a random preimage hash with no known preimage", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
-    await probeProvider(BOLTZ, fetchImpl);
-    await probeProvider(BOLTZ, fetchImpl);
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
+    await probeProvider(SATS_ROUTING, fetchImpl);
+    await probeProvider(SATS_ROUTING, fetchImpl);
     const hashes = calls.map((c) => (c.body as { preimageHash: string }).preimageHash);
     expect(hashes[0]).toMatch(/^[0-9a-f]{64}$/);
     expect(hashes[0]).not.toBe(hashes[1]);
   });
 });
 
-// The probe answers "is this backend creating swaps", and it is allowed exactly
-// one way to say yes.
 describe("probeProvider — alive has to be PROVEN, never assumed", () => {
   it("accepts the amount complaint in the wordings a backend actually returns", async () => {
     for (const body of [
+      '{"error":"1 is less than minimal of 100"}',
       '{"error":"1 is less than minimal of 25000"}',
       '{"error":"BENEATH_MINIMAL"}',
       '{"error":"amount is below the minimum"}',
       '{"error":"invoiceAmount too small"}'
     ]) {
-      const { fetchImpl } = scriptedProbe({ [BOLTZ.apiUrl]: { status: 400, body } });
-      expect(await probeProvider(BOLTZ, fetchImpl)).toBe(true);
+      const { fetchImpl } = scriptedProbe({ [SATS_ROUTING.apiUrl]: { status: 400, body } });
+      expect(await probeProvider(SATS_ROUTING, fetchImpl)).toBe(true);
     }
   });
 
-  it("calls a 400 nobody has a pattern for DEAD, so the fallback fires", async () => {
+  it("calls a 400 nobody has a pattern for DEAD", async () => {
     for (const body of [
       '{"error":"swaps are paused for maintenence"}',
       '{"error":"could not create swap"}',
@@ -125,52 +146,61 @@ describe("probeProvider — alive has to be PROVEN, never assumed", () => {
       "Bad Request",
       ""
     ]) {
-      const { fetchImpl } = scriptedProbe({ [BOLTZ.apiUrl]: { status: 400, body } });
-      expect(await probeProvider(BOLTZ, fetchImpl)).toBe(false);
+      const { fetchImpl } = scriptedProbe({ [SATS_ROUTING.apiUrl]: { status: 400, body } });
+      expect(await probeProvider(SATS_ROUTING, fetchImpl)).toBe(false);
     }
   });
 
   it("a 2xx means the probe CREATED something — alive, and loud about it", async () => {
     const logger = { warn: vi.fn() };
     const { fetchImpl } = scriptedProbe({
-      [BOLTZ.apiUrl]: { status: 201, body: '{"id":"probe-created-a-swap"}' }
+      [SATS_ROUTING.apiUrl]: {
+        status: 201,
+        body: '{"id":"probe-created-a-swap","invoice":"lnbc10n1probe"}'
+      }
     });
-    expect(await probeProvider(BOLTZ, fetchImpl, logger)).toBe(true);
+    expect(await probeProvider(SATS_ROUTING, fetchImpl, logger)).toBe(true);
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 
-  it("a rewording of the amount complaint costs availability, never money", async () => {
-    // The failure mode this inversion BUYS: reword "less than minimal" and the
-    // healthy backend reads dead, so the process runs on the fallback. The mode
-    // it SELLS is the one that stranded us — a new refusal read as alive, with
-    // the selection pinned to a backend that creates nothing.
-    const reworded = scriptedProbe({
-      [BOLTZ.apiUrl]: { status: 400, body: '{"error":"requested value under the accepted floor"}' },
-      [COINOS.apiUrl]: ALIVE
-    });
-    expect((await selectSwapProvider({ fetchImpl: reworded.fetchImpl })).id).toBe("coinos");
+  it("rejects a 2xx response that does not carry valid swap JSON (id + invoice)", async () => {
+    const logger = { warn: vi.fn() };
+    for (const body of ["<html>captive portal</html>", "{}", '{"id":"only-id"}', '{"invoice":"only-inv"}']) {
+      const { fetchImpl } = scriptedProbe({
+        [SATS_ROUTING.apiUrl]: { status: 200, body }
+      });
+      expect(await probeProvider(SATS_ROUTING, fetchImpl, logger)).toBe(false);
+    }
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 });
 
-describe("selectSwapProvider — ordered walk, cached per process", () => {
-  it("keeps Boltz while it is healthy and never probes the fallback", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl })).id).toBe("boltz");
-    expect(calls).toHaveLength(1);
+describe("selectSwapProvider — probes active providers only, cached per process", () => {
+  it("selects SATS Routing and NEVER probes inactive Boltz or Coinos", async () => {
+    const { fetchImpl, calls } = scriptedProbe({
+      [SATS_ROUTING.apiUrl]: ALIVE,
+      [BOLTZ.apiUrl]: ALIVE,
+      [COINOS.apiUrl]: ALIVE
+    });
+    expect((await selectSwapProvider({ fetchImpl })).id).toBe("satsrouting");
+    expect(calls.map((c) => c.url)).toEqual([`${SATS_ROUTING.apiUrl}/v2/swap/reverse`]);
+    expect(getSelectedProvider()?.id).toBe("satsrouting");
   });
 
-  it("falls through to Coinos when Boltz has creation switched off", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl })).id).toBe("coinos");
-    expect(calls.map((c) => c.url)).toEqual([
-      `${BOLTZ.apiUrl}/v2/swap/reverse`,
-      `${COINOS.apiUrl}/v2/swap/reverse`
-    ]);
-    expect(getSelectedProvider()?.id).toBe("coinos");
+  it("fails cleanly with SWAP_PROVIDER_UNAVAILABLE when SATS Routing is down — NEVER falls back to Boltz or Coinos", async () => {
+    const { fetchImpl, calls } = scriptedProbe({
+      [SATS_ROUTING.apiUrl]: DISABLED,
+      [BOLTZ.apiUrl]: ALIVE,
+      [COINOS.apiUrl]: ALIVE
+    });
+    await expect(selectSwapProvider({ fetchImpl })).rejects.toSatisfy((e) =>
+      isDepixSdkError(e, "SWAP_PROVIDER_UNAVAILABLE")
+    );
+    expect(calls.map((c) => c.url)).toEqual([`${SATS_ROUTING.apiUrl}/v2/swap/reverse`]);
   });
 
   it("caches the answer, and a forced re-probe bypasses the cache", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
     await selectSwapProvider({ fetchImpl });
     await selectSwapProvider({ fetchImpl });
     expect(calls).toHaveLength(1);
@@ -178,20 +208,20 @@ describe("selectSwapProvider — ordered walk, cached per process", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("throws a typed, retryable error when every backend is off — and does NOT cache it", async () => {
-    const dead = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: DISABLED });
+  it("does NOT cache a failed selection, so recovery works on the next call", async () => {
+    const dead = scriptedProbe({ [SATS_ROUTING.apiUrl]: DISABLED });
     await expect(selectSwapProvider({ fetchImpl: dead.fetchImpl })).rejects.toSatisfy((e) =>
       isDepixSdkError(e, "SWAP_PROVIDER_UNAVAILABLE")
     );
     await expect(selectSwapProvider({ fetchImpl: dead.fetchImpl })).rejects.toThrow();
-    expect(dead.calls).toHaveLength(4); // both probes ran twice — nothing was cached
+    expect(dead.calls).toHaveLength(2);
 
-    const recovered = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: recovered.fetchImpl })).id).toBe("boltz");
+    const recovered = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
+    expect((await selectSwapProvider({ fetchImpl: recovered.fetchImpl })).id).toBe("satsrouting");
   });
 
-  it("carries the contact of every provider in the unavailable error (G3 actionable)", async () => {
-    const { fetchImpl } = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: DISABLED });
+  it("carries the contact of every active provider in the unavailable error (G3 actionable)", async () => {
+    const { fetchImpl } = scriptedProbe({ [SATS_ROUTING.apiUrl]: DISABLED });
     try {
       await selectSwapProvider({ fetchImpl });
       expect.unreachable();
@@ -206,59 +236,34 @@ describe("selectSwapProvider — ordered walk, cached per process", () => {
   });
 });
 
-// Without a TTL the cached pick outlives the outage that caused it: Boltz comes
-// back and a process that fell to the fallback stays there until it restarts.
 describe("selectSwapProvider — the cached pick expires", () => {
-  it("answers from the cache for the whole TTL", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
+  it("answers from the cache for the whole TTL and re-probes once expired", async () => {
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
     let t = 1_700_000_000_000;
     const now = (): number => t;
     await selectSwapProvider({ fetchImpl, now });
     t += SELECTION_TTL_MS - 1;
     await selectSwapProvider({ fetchImpl, now });
     expect(calls).toHaveLength(1);
-  });
 
-  it("walks the list from the TOP again once the TTL is up", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    let t = 1_700_000_000_000;
-    const now = (): number => t;
-    expect((await selectSwapProvider({ fetchImpl, now })).id).toBe("coinos");
-    t += SELECTION_TTL_MS;
+    t += 1;
     await selectSwapProvider({ fetchImpl, now });
-    // Boltz is asked FIRST on the second walk — the fallback is not a new home.
-    expect(calls.map((c) => c.url)).toEqual([
-      `${BOLTZ.apiUrl}/v2/swap/reverse`,
-      `${COINOS.apiUrl}/v2/swap/reverse`,
-      `${BOLTZ.apiUrl}/v2/swap/reverse`,
-      `${COINOS.apiUrl}/v2/swap/reverse`
-    ]);
+    expect(calls).toHaveLength(2);
   });
 
-  it("comes back to Boltz when Boltz comes back — no restart", async () => {
+  it("a creation failure drops the pick long before the TTL", async () => {
     let t = 1_700_000_000_000;
     const now = (): number => t;
-    const down = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: down.fetchImpl, now })).id).toBe("coinos");
-
-    t += SELECTION_TTL_MS;
-    const revived = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: revived.fetchImpl, now })).id).toBe("boltz");
-    expect(getSelectedProvider()?.id).toBe("boltz");
-    expect(revived.calls).toHaveLength(1); // Boltz answered; Coinos was never asked
-  });
-
-  it("a creation failure still drops the pick long before the TTL", async () => {
-    let t = 1_700_000_000_000;
-    const now = (): number => t;
-    const first = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
+    const first = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
     await selectSwapProvider({ fetchImpl: first.fetchImpl, now });
 
     expect(invalidateSelectionOnCreationFailure(new Error("refused"))).toBe(true);
 
-    t += 1; // nowhere near the TTL
-    const second = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: second.fetchImpl, now })).id).toBe("coinos");
+    t += 1;
+    const second = scriptedProbe({ [SATS_ROUTING.apiUrl]: DISABLED });
+    await expect(selectSwapProvider({ fetchImpl: second.fetchImpl, now })).rejects.toSatisfy((e) =>
+      isDepixSdkError(e, "SWAP_PROVIDER_UNAVAILABLE")
+    );
   });
 
   it("a FORCED pin does not expire — the harness stays where it was put", async () => {
@@ -266,7 +271,7 @@ describe("selectSwapProvider — the cached pick expires", () => {
     const now = (): number => t;
     forceSwapProvider("coinos");
     t += SELECTION_TTL_MS * 10;
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
     expect((await selectSwapProvider({ fetchImpl, now })).id).toBe("coinos");
     expect(calls).toHaveLength(0);
   });
@@ -286,16 +291,6 @@ describe("selectSwapProvider — the cached pick expires", () => {
 });
 
 describe("invalidateSelectionOnCreationFailure — a dead pick is not retried forever", () => {
-  it("re-probes after a provider-side creation failure", async () => {
-    const first = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
-    await selectSwapProvider({ fetchImpl: first.fetchImpl });
-
-    expect(invalidateSelectionOnCreationFailure(new Error("swap creation is disabled"))).toBe(true);
-
-    const second = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: second.fetchImpl })).id).toBe("coinos");
-  });
-
   it("blames the backend for anything that is not one of OUR typed guards", async () => {
     for (const err of [
       new BoltzApiError("swaps are paused for maintenence", { status: 400 }),
@@ -305,8 +300,6 @@ describe("invalidateSelectionOnCreationFailure — a dead pick is not retried fo
     ]) {
       expect(invalidateSelectionOnCreationFailure(err)).toBe(true);
     }
-    // Our own fail-closed guards and the wallet's own refusals are not the
-    // backend's fault — re-probing there would just churn.
     for (const err of [
       new ConversionError("INVOICE_NO_AMOUNT", "This invoice has no defined amount"),
       new ConversionError("LOCKUP_INFLATED", "expectedAmount exceeds the invoice + margin"),
@@ -318,34 +311,17 @@ describe("invalidateSelectionOnCreationFailure — a dead pick is not retried fo
   });
 
   it("keeps the cached selection when the failure was ours", async () => {
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
     await selectSwapProvider({ fetchImpl });
     invalidateSelectionOnCreationFailure(new ConversionError("INVOICE_NO_AMOUNT", "no amount"));
     await selectSwapProvider({ fetchImpl });
     expect(calls).toHaveLength(1);
   });
-
-  it("REGRESSION: a refusal nobody wrote a regex for still frees the process to fall back", async () => {
-    const first = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: first.fetchImpl })).id).toBe("boltz");
-
-    // Creation refused in wording no pattern here matches. Under a
-    // wording-matched rule this read as OUR fault: the cached pick survived and
-    // the fallback never fired again for the life of the process.
-    expect(
-      invalidateSelectionOnCreationFailure(
-        new BoltzApiError("swaps are paused for maintenence", { status: 400 })
-      )
-    ).toBe(true);
-
-    const second = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl: second.fetchImpl })).id).toBe("coinos");
-    expect(second.calls).toHaveLength(2); // it really walked the list again
-  });
 });
 
-describe("getProviderById — a swap belongs to whoever created it", () => {
-  it("resolves each known id and falls back to Boltz for a record written before providers existed", () => {
+describe("getProviderById — a swap belongs to whoever created it (including retired providers)", () => {
+  it("resolves active and retired ids and falls back to Boltz for pre-provider records", () => {
+    expect(getProviderById("satsrouting").id).toBe("satsrouting");
     expect(getProviderById("coinos").id).toBe("coinos");
     expect(getProviderById("boltz").id).toBe("boltz");
     expect(getProviderById(undefined).id).toBe("boltz");
@@ -355,14 +331,15 @@ describe("getProviderById — a swap belongs to whoever created it", () => {
 });
 
 describe("the stablecoin route stays pinned to Boltz", () => {
-  it("is Boltz, and its liveness is probed on its own (never the selection's)", async () => {
+  it("is Boltz, and its liveness is probed on its own (independent of SATS Routing)", async () => {
     expect(STABLECOIN_PROVIDER.id).toBe("boltz");
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: DISABLED, [COINOS.apiUrl]: ALIVE });
-    expect((await selectSwapProvider({ fetchImpl })).id).toBe("coinos");
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE, [BOLTZ.apiUrl]: DISABLED });
+    expect((await selectSwapProvider({ fetchImpl })).id).toBe("satsrouting");
     expect(await isStablecoinProviderLive({ fetchImpl })).toBe(false);
-    expect(calls.every((c) => !c.url.startsWith(COINOS.apiUrl) || c.url === `${COINOS.apiUrl}/v2/swap/reverse`)).toBe(
-      true
-    );
+    expect(calls.map((c) => c.url)).toEqual([
+      `${SATS_ROUTING.apiUrl}/v2/swap/reverse`,
+      `${BOLTZ.apiUrl}/v2/swap/reverse`
+    ]);
     await expect(assertStablecoinProviderLive({ fetchImpl })).rejects.toSatisfy((e) =>
       isDepixSdkError(e, "SWAP_PROVIDER_UNAVAILABLE")
     );
@@ -374,18 +351,17 @@ describe("the stablecoin route stays pinned to Boltz", () => {
   });
 });
 
-describe("forceSwapProvider — the dry-run harness pins a provider the probe would skip", () => {
+describe("forceSwapProvider — the dry-run harness pins any known provider (active or inactive)", () => {
   it("selects without probing, and rejects an unknown id", async () => {
+    expect(forceSwapProvider("satsrouting").id).toBe("satsrouting");
     expect(forceSwapProvider("coinos").id).toBe("coinos");
-    const { fetchImpl, calls } = scriptedProbe({ [BOLTZ.apiUrl]: ALIVE });
+    const { fetchImpl, calls } = scriptedProbe({ [SATS_ROUTING.apiUrl]: ALIVE });
     expect((await selectSwapProvider({ fetchImpl })).id).toBe("coinos");
     expect(calls).toHaveLength(0);
     expect(() => forceSwapProvider("nope" as never)).toThrow(/Unknown swap provider/);
   });
 });
 
-// The part the browser port never needed: boltz-swaps keeps ONE config for the
-// whole process, and the engine runs swaps concurrently.
 describe("withProvider — each call chain resolves its OWN backend", () => {
   beforeEach(() => {
     resetBoltzConfigForTests();
@@ -407,17 +383,15 @@ describe("withProvider — each call chain resolves its OWN backend", () => {
 
   it("survives an await inside the context", async () => {
     const getBoltzApiUrl = await configuredApiUrl();
-    await withProvider(COINOS, async () => {
+    await withProvider(SATS_ROUTING, async () => {
       await new Promise((r) => setTimeout(r, 5));
-      expect(getBoltzApiUrl()).toBe(COINOS.apiUrl);
+      expect(getBoltzApiUrl()).toBe(SATS_ROUTING.apiUrl);
     });
     expect(getBoltzApiUrl()).toBe(BOLTZ.apiUrl);
   });
 
-  it("keeps a Lightning flow on Coinos while a stablecoin flow interleaves on Boltz", async () => {
+  it("keeps a Lightning flow on SATS Routing while a stablecoin flow interleaves on Boltz", async () => {
     const getBoltzApiUrl = await configuredApiUrl();
-    // Interleave deliberately: each step of each flow reads the config AFTER the
-    // other flow has had a chance to re-point it.
     const observe = (provider: SwapProvider, delays: number[]): Promise<string[]> =>
       withProvider(provider, async () => {
         const seen: string[] = [];
@@ -429,11 +403,11 @@ describe("withProvider — each call chain resolves its OWN backend", () => {
       });
 
     const [lightning, stablecoin] = await Promise.all([
-      observe(COINOS, [0, 4, 8, 12]),
+      observe(SATS_ROUTING, [0, 4, 8, 12]),
       observe(STABLECOIN_PROVIDER, [2, 6, 10, 14])
     ]);
 
-    expect(lightning).toEqual(Array(4).fill(COINOS.apiUrl));
+    expect(lightning).toEqual(Array(4).fill(SATS_ROUTING.apiUrl));
     expect(stablecoin).toEqual(Array(4).fill(BOLTZ.apiUrl));
   });
 });

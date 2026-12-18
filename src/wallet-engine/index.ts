@@ -95,8 +95,10 @@ export {
   BoltzConvert,
   BOLTZ_API_BASE,
   BOLTZ_WS_URL,
-  // Swap-provider fallback (§5.3): Boltz first, then whoever else is answering.
+  // Swap-provider registry (§5.3): SATS Routing active; Boltz & Coinos inactive (recovery-only).
   SWAP_PROVIDERS,
+  INACTIVE_SWAP_PROVIDERS,
+  ALL_SWAP_PROVIDERS,
   STABLECOIN_PROVIDER,
   boltzRouteAvailability,
   forceSwapProvider,
@@ -185,9 +187,17 @@ export { verifyWebhookSignature, type VerifyWebhookOptions } from "./webhooks.js
 export { ASSETS, DEPIX_SATS_PER_BRL_CENT, type AssetInfo, type AssetKey } from "./assets.js";
 
 export {
+  BROADCAST_FAILURE_KINDS,
   DEFAULT_ESPLORA_PROVIDERS,
+  classifyBroadcastError,
+  type BroadcastFailureKind,
+  type EsploraAddressUtxo,
   type EsploraProvider
 } from "./sync/sync.js";
+export {
+  ESPLORA_REQUEST_TIMEOUT_S,
+  createLwkEsploraClient
+} from "./engine/lwk.js";
 
 export {
   DEFAULT_DAILY_LIMIT_BRL_CENTS,
@@ -312,6 +322,8 @@ export {
 export {
   createSideSwapClient,
   SIDESWAP_WS_URL,
+  SIDESWAP_USER_AGENT,
+  SIDESWAP_CLIENT_VERSION,
   type SideSwapClient,
   type SideSwapClientOptions,
   type SideSwapUtxo,

@@ -126,6 +126,24 @@ describe("get_support_ticket (spec §8)", () => {
       { id: "tmsg_3", sender: "user", body: "erro.png", created_at: "2026-07-22 13:30:00", attachment: { name: "erro.png", mime: "image/png" } },
     ]);
     expect((out.messages[0] as Record<string, unknown>).tg_update_id).toBeUndefined();
+    expect(out).not.toHaveProperty("support_typing");
+    expect(z.object(s.getSupportTicketOutput).safeParse(out).success).toBe(true);
+  });
+
+  it("passes through rating, rated_at and support_typing when present", async () => {
+    const { client } = makeClient([
+      {
+        status: 200,
+        json: {
+          ticket: { ...TICKET, status: "closed", closed_reason: "user", closed_at: "2026-07-22 14:00:00", rating: 10, rated_at: "2026-07-22 14:05:00" },
+          messages: [],
+          support_typing: true,
+        },
+      },
+    ]);
+    const out = await getSupportTicket(client, { id: "tkt_ab12cd34ef" });
+    expect(out.ticket).toMatchObject({ rating: 10, rated_at: "2026-07-22 14:05:00" });
+    expect(out.support_typing).toBe(true);
     expect(z.object(s.getSupportTicketOutput).safeParse(out).success).toBe(true);
   });
 });

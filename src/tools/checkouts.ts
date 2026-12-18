@@ -118,6 +118,11 @@ function normalizeCheckoutListItem(raw: Record<string, unknown>) {
   if (duePct !== null) out.depix_discount_pct = duePct;
   const dueCents = numOrNull(raw.depix_due_cents);
   if (dueCents !== null) out.depix_due_cents = dueCents;
+  // Payer name + Liquid settlement txid (OpenAPI 0.54.0). Key-presence emit so
+  // null ("unpaid / DePix rail / pending callback") survives while older API
+  // deployments simply omit the keys.
+  if ("payer_name" in raw) out.payer_name = strOrNull(raw.payer_name);
+  if ("blockchain_tx_id" in raw) out.blockchain_tx_id = strOrNull(raw.blockchain_tx_id);
   // The hold pair — the API has carried it on list items since 0.31.0 and this
   // allowlist silently dropped both, so a held sale was indistinguishable from
   // one settling in seconds (same `processing`, no date). Key-presence emit,

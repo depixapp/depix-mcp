@@ -20,6 +20,7 @@ import {
   Address,
   AssetId,
   EsploraClient,
+  EsploraClientBuilder,
   Mnemonic,
   Network,
   Pset,
@@ -27,6 +28,8 @@ import {
   Transaction,
   TxBuilder,
   Update,
+  WaterfallsClient,
+  WaterfallsClientBuilder,
   Wollet,
   WolletDescriptor
 } from "lwk_node";
@@ -34,13 +37,11 @@ import { WalletError } from "../errors.js";
 
 // Re-export the classes the SDK uses so every other module goes through this
 // wrapper (single import point = single place to swap in candidate A).
-export { Address, AssetId, EsploraClient, Mnemonic, Network, Pset, Signer, Transaction, TxBuilder, Update, Wollet, WolletDescriptor };
-
-// Namespace-style access for guardian checks (e.g. lwk.Pset.prototype.addDetails).
-export const lwk = {
+export {
   Address,
   AssetId,
   EsploraClient,
+  EsploraClientBuilder,
   Mnemonic,
   Network,
   Pset,
@@ -48,9 +49,87 @@ export const lwk = {
   Transaction,
   TxBuilder,
   Update,
+  WaterfallsClient,
+  WaterfallsClientBuilder,
   Wollet,
   WolletDescriptor
 };
+
+// Namespace-style access for guardian checks (e.g. lwk.Pset.prototype.addDetails)
+// and createLwkEsploraClient.
+export const lwk = {
+  Address,
+  AssetId,
+  EsploraClient,
+  EsploraClientBuilder,
+  Mnemonic,
+  Network,
+  Pset,
+  Signer,
+  Transaction,
+  TxBuilder,
+  Update,
+  WaterfallsClient,
+  WaterfallsClientBuilder,
+  Wollet,
+  WolletDescriptor
+};
+
+/**
+ * Per-request timeout, in seconds, of the LWK Esplora/Waterfalls client
+ * (frontend commit 9ff586c parity). LWK 0.21 gave the old 5-argument
+ * `new EsploraClient(...)` a fixed default timeout of 5s, shorter than our
+ * proxy legitimately spends upstream on a waterfalls descriptor scan (up to
+ * 30s) or broadcast chain (15s + 15s). 45s sits above one full proxy round
+ * and below the wallet's 60s warm-sync guard. LWK takes a u8, so <= 255.
+ */
+export const ESPLORA_REQUEST_TIMEOUT_S = 45;
+
+export interface LwkClientFactorySurface {
+  WaterfallsClientBuilder?: {
+    new (network: Network, url: string): {
+      concurrency(concurrency: number): {
+        timeout?: (seconds: number) => { build(): unknown };
+        build(): unknown;
+      };
+    };
+  };
+  EsploraClientBuilder?: {
+    new (network: Network, url: string): {
+      concurrency(concurrency: number): {
+        timeout?: (seconds: number) => { build(): unknown };
+        build(): unknown;
+      };
+    };
+  };
+  EsploraClient: {
+    new (network: Network, url: string, waterfalls: boolean, concurrency: number, utxoOnly: boolean): unknown;
+  };
+}
+
+/**
+ * Build the LWK network client for one provider (frontend 9ff586c parity).
+ * Uses WaterfallsClientBuilder / EsploraClientBuilder with `.timeout(45)`.
+ * `.timeout()` is marked experimental upstream, so each step is feature-checked
+ * and a future LWK without it degrades to the default instead of failing every
+ * scan and broadcast.
+ */
+export function createLwkEsploraClient<T = EsploraClient | WaterfallsClient>(
+  l: LwkClientFactorySurface,
+  net: Network,
+  url: string,
+  opts: { waterfalls: boolean; concurrency: number }
+): T {
+  const Builder = opts.waterfalls ? l.WaterfallsClientBuilder : l.EsploraClientBuilder;
+  if (typeof Builder !== "function") {
+    return new l.EsploraClient(net, url, opts.waterfalls, opts.concurrency, false) as T;
+  }
+  let builder = new Builder(net, url).concurrency(opts.concurrency);
+  if (typeof builder.timeout === "function") {
+    builder = builder.timeout(ESPLORA_REQUEST_TIMEOUT_S);
+  }
+  return builder.build() as T;
+}
 
 let cachedMainnet: Network | null = null;
 

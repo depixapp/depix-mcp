@@ -112,11 +112,12 @@ describe("get_onboarding_status (§4.3)", () => {
     // never "pending" or "done".
     const wallet = out.steps.find((s) => s.id === "wallet")!;
     expect(wallet.state).toBe("unknown");
-    // Copy is bilingual and hardcoded in the MCP.
+    // Copy is bilingual and hardcoded in the MCP (and does NOT falsely claim Cofre exemption).
     const deposit = out.steps.find((s) => s.id === "deposit")!;
     expect(deposit.title.pt.length).toBeGreaterThan(0);
     expect(deposit.title.en.length).toBeGreaterThan(0);
-    // The verification deposit deep link declares the Cofre exemption.
+    expect(deposit.instruction.pt).not.toContain("não ocupa o limite do Cofre");
+    expect(deposit.instruction.en).not.toContain("does not occupy the Cofre cap");
     expect(deposit.app_url).toContain("flow=verification");
     expect(deposit.numbers).toMatchObject({ target_cents: 2000, remaining_cents: 2000 });
   });
@@ -147,7 +148,7 @@ describe("get_onboarding_status (§4.3)", () => {
     expect(out.next_step).toBe("ready");
   });
 
-  it("self-heal that is stuck (under review) surfaces a verification step, never fails the read", async () => {
+  it("self-heal that is blocked surfaces a verification step with accurate guidance, never fails the read", async () => {
     const out = await getOnboardingStatus(
       client([
         {
@@ -160,7 +161,12 @@ describe("get_onboarding_status (§4.3)", () => {
     );
     expect(out.self_healed).toBe(false);
     expect(out.verified).toBe(false);
-    expect(out.steps.map((s) => s.id)).toContain("verification");
+    const verStep = out.steps.find((s) => s.id === "verification")!;
+    expect(verStep).toBeDefined();
+    expect(verStep.title.pt).toBe("Verificação pendente ou indisponível");
+    expect(verStep.title.en).toBe("Verification blocked or needs attention");
+    expect(verStep.title.pt).not.toContain("em análise");
+    expect(verStep.title.en).not.toContain("under review");
   });
 
   it("an UNKNOWN backend step id falls back to __unknown copy — it never vanishes", async () => {

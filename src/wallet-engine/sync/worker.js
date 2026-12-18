@@ -26,7 +26,38 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
-import { EsploraClient, Network, Update, Wollet, WolletDescriptor } from "lwk_node";
+import {
+  EsploraClient,
+  EsploraClientBuilder,
+  Network,
+  Update,
+  WaterfallsClientBuilder,
+  Wollet,
+  WolletDescriptor
+} from "lwk_node";
+
+// Per-request timeout (seconds) for LWK 0.21+ clients (matches engine/lwk.ts
+// ESPLORA_REQUEST_TIMEOUT_S and frontend commit 9ff586c). Self-contained here
+// because worker.js imports only lwk_node + Node builtins.
+const ESPLORA_REQUEST_TIMEOUT_S = 45;
+
+/**
+ * Build the LWK network client with a 45s per-request timeout, degrading
+ * gracefully if a future LWK renames the experimental `.timeout()` or builder.
+ * @param {import("lwk_node").Network} network
+ * @param {{ url: string, waterfalls: boolean, concurrency: number }} provider
+ */
+function buildLwkClient(network, provider) {
+  const Builder = provider.waterfalls ? WaterfallsClientBuilder : EsploraClientBuilder;
+  if (typeof Builder !== "function") {
+    return new EsploraClient(network, provider.url, provider.waterfalls, provider.concurrency, false);
+  }
+  let builder = new Builder(network, provider.url).concurrency(provider.concurrency);
+  if (typeof builder.timeout === "function") {
+    builder = builder.timeout(ESPLORA_REQUEST_TIMEOUT_S);
+  }
+  return builder.build();
+}
 
 /**
  * Replay the persisted update chain into a fresh Wollet (tolerant: a missing
@@ -61,13 +92,7 @@ async function main() {
   const network = Network.mainnet();
   const wollet = new Wollet(network, new WolletDescriptor(descriptor));
   await replayChain(wollet, dataDir);
-  const client = new EsploraClient(
-    network,
-    provider.url,
-    provider.waterfalls,
-    provider.concurrency,
-    false
-  );
+  const client = buildLwkClient(network, provider);
   // Degraded coverage-floor replay: a vanilla fullScan truncates at
   // gap_limit=20; scanning to the proven floor prevents a wrong-balance
   // rebuild during a waterfalls outage (main thread decides the value).
@@ -76,9 +101,18 @@ async function main() {
     typeof scanToIndex === "number" &&
     Number.isInteger(scanToIndex) &&
     scanToIndex > 0;
-  const update = useToIndex
-    ? await client.fullScanToIndex(wollet, scanToIndex)
-    : await client.fullScan(wollet);
+  let update;
+  try {
+    update = useToIndex
+      ? await client.fullScanToIndex(wollet, scanToIndex)
+      : await client.fullScan(wollet);
+  } finally {
+    try {
+      client.free?.();
+    } catch {
+      // best effort
+    }
+  }
   if (!update) {
     parentPort?.postMessage({ ok: true, bytes: null });
     return;

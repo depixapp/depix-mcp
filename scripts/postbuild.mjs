@@ -36,3 +36,20 @@ if (affiliate && affiliate.length > 0) {
 } else {
   console.log("[postbuild] SIDESHIFT_AFFILIATE_ID unset — the compiled engine keeps its runtime env read.");
 }
+
+// SideSwap partner key — same conditional bake as SIDESHIFT_AFFILIATE_ID:
+// non-empty at build/publish time -> bake literal into compiled module; unset
+// -> keep runtime `process.env.SIDESWAP_API_KEY` read (empty = no login_client,
+// swaps proceed unattributed). Never print the key value.
+const sideswapKey = (process.env.SIDESWAP_API_KEY ?? "").trim();
+const sideswapTarget = join(dist, "wallet-engine", "convert", "sideswap-partner.js");
+if (sideswapKey.length > 0) {
+  if (!existsSync(sideswapTarget)) {
+    console.error(`[postbuild] ${sideswapTarget} not found — the wallet engine did not compile.`);
+    process.exit(1);
+  }
+  writeFileSync(sideswapTarget, `export const SIDESWAP_PARTNER_API_KEY = ${JSON.stringify(sideswapKey)};\n`);
+  console.log("[postbuild] baked SIDESWAP_API_KEY into the compiled engine.");
+} else {
+  console.log("[postbuild] SIDESWAP_API_KEY unset — the compiled engine keeps its runtime env read.");
+}

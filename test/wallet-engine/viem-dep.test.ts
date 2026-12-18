@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 
 // Bumping viem means updating this on purpose — the tripwire exists so a bump is
 // never silent.
-const PINNED_VIEM = "2.56.1";
+const PINNED_VIEM = "2.58.13";
 
 const rootUrl = new URL("../../", import.meta.url); // package root (test/wallet-engine/ is two levels down)
 const read = (rel: string): string => readFileSync(new URL(rel, rootUrl), "utf8");

@@ -15,9 +15,8 @@ import type { ApiClient } from "../apiClient.js";
 import { ToolError } from "../errors.js";
 import { arr, numOrNull, rec, str } from "./access.js";
 
-// Absolute deep links (§4.3). flow=verification on the deposit is load-bearing:
-// it declares the Cofre exemption (the verification deposit does not occupy the
-// receive cap). action=deposit alone WOULD occupy it.
+// Absolute deep links (§4.3). flow=verification steers the app's deposit screen
+// to the verification workflow.
 const APP_HOME = "https://depixapp.com/app/home";
 const DEEP_LINKS: Record<string, string | null> = {
   wallet: APP_HOME,
@@ -56,8 +55,8 @@ const ONBOARDING_COPY: Record<string, Copy> = {
   deposit: {
     title: { pt: "Depositar via Pix (com seu CPF)", en: "Deposit via Pix (with your CPF)" },
     instruction: {
-      pt: "Deposite via Pix pagando com o SEU CPF. Esse depósito de verificação não ocupa o limite do Cofre.",
-      en: "Deposit via Pix paying with YOUR OWN CPF. This verification deposit does not occupy the Cofre cap.",
+      pt: "Deposite via Pix pagando com o SEU CPF.",
+      en: "Deposit via Pix paying with YOUR OWN CPF.",
     },
   },
   convert_lbtc: {
@@ -89,10 +88,10 @@ const ONBOARDING_COPY: Record<string, Copy> = {
     },
   },
   verification: {
-    title: { pt: "Verificação em análise", en: "Verification under review" },
+    title: { pt: "Verificação pendente ou indisponível", en: "Verification blocked or needs attention" },
     instruction: {
-      pt: "Os passos estão completos; a verificação está sendo avaliada. Tente de novo em alguns minutos.",
-      en: "The steps are complete; the verification is being evaluated. Try again in a few minutes.",
+      pt: "Os passos estão completos, mas a verificação não pôde ser concluída automaticamente. Confira o status da conta (por exemplo, CPF/CNPJ já usado em outra conta) ou fale com o suporte.",
+      en: "The steps are complete, but verification could not finish automatically. Check your account status (for example, a CPF/CNPJ already used on another account) or contact support.",
     },
   },
   merchant: {

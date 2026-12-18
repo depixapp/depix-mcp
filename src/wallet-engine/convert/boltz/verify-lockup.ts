@@ -96,7 +96,14 @@ export async function assertLockupAddressBindsToUser(params: VerifyLockupParams)
   const refundKeys = { privateKey: hex.decode(refundPrivateKey), publicKey: hex.decode(refundPublicKey) };
   const claimPub = hex.decode(serverPublicKey);
   const hashBytes = hex.decode(expectedHash);
-  const timeout = Number(timeoutBlockHeight) || 0;
+  const timeout = Number(timeoutBlockHeight);
+  // Values >= 500_000_000 are interpreted by CLTV as UNIX timestamps, not block heights.
+  if (!Number.isInteger(timeout) || timeout <= 0 || timeout >= 500_000_000) {
+    throw new ConversionError(
+      "LOCKUP_TREE_MISMATCH",
+      "Boltz lockup verification: invalid timeoutBlockHeight — cancelled before locking funds"
+    );
+  }
 
   // 1. Reconstruct the tree from OUR inputs; require the server's to equal it
   //    byte-for-byte. Boltz is the claimer on the L-BTC lockup, so the claim leaf
